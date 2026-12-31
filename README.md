@@ -1,5 +1,9 @@
 # `ebml_mkv` (`Blood-Libs/ebml-mkv`)
 
+<!-- blood-libs:install:start -->
+> **Install (Blood `v0.0.26`):** `blood pkg add github:Blood-Libs/ebml-mkv@v0.1.0 --name ebml_mkv` · Pure Blood (`caps: []`, `0 unsafe`, native + freestanding `wasm32-unknown-unknown`).
+<!-- blood-libs:install:end -->
+
 Pure Blood (`v0.0.26`) zero-allocation binary wire codec for **EBML (RFC 8794 — Extensible
 Binary Meta Language)** and **Matroska (`.mkv` / `.mka`) / WebM (RFC 9559)** media containers.
 
@@ -70,6 +74,27 @@ blood lint
 blood test --engine vm
 blood test --engine native
 ```
+
+<!-- blood-libs:benchmarks:start -->
+## Benchmarks (Blood `v0.0.26` / pkg `v0.1.0` vs Rust `1.101`)
+
+Measured on Linux x86_64 (AMD Ryzen 9 9950X3D, Ubuntu 24.04 Docker, Clang 18.1.3, LLD/`wasm-ld` 18.1.3, `rustc 1.101.0`, Node.js v22.24.0 V8, `wasm-opt` 108, `gzip -9 -n`) against `ebml-iterable` 0.7.1 using identical fixtures, identical FNV-1a 64-bit output checksums (`11190819231563952487`), ABBA interleaving, and `5×` liveness gates. Full harness and all 148 libraries: [`Blood-Libs/benchmarks`](https://github.com/Blood-Libs/benchmarks).
+
+**Workload:** 147-ebml-mkv Benchmark Workload (RFC 8794 EBML & RFC 9559 Matroska / WebM Streaming Parse)
+
+| Metric | Blood `v0.0.26` (`0 unsafe`) | Rust `1.101` (`lto=fat`) | Comparison |
+|---|---:|---:|---|
+| **Native x86_64 speed** (median, 15 ABBA) | 0.156 ms/call | 0.186 ms/call | **Blood 1.19× faster** |
+| **Native Peak RSS** (`/usr/bin/time -v`) | 1912 KiB | 2136 KiB | -10% |
+| **Native ELF binary** (stripped release) | 173.5 KiB | 336.3 KiB | -48% |
+| **Release build time** (cold) | 1.6s | 4.2s | 2.6× faster Blood build |
+| **WASM32 speed** (Node V8, 0 host imports) | 0.158 ms/call | 0.218 ms/call | **Blood 1.38× faster** |
+| **WASM32 `speed` size** (raw / `gzip -9 -n`) | 29.8 KiB / **8.4 KiB** | 66.4 KiB / 26.7 KiB | -69% gzip |
+| **WASM32 `size + wasm-opt -Oz`** (raw / gz) | 14.0 KiB / **6.5 KiB** | 60.5 KiB / 27.3 KiB | -76% gzip |
+| **Native LLVM test suite** (`--engine native`) | `ok listed=0 picked=37 executed=37 passed=37 failed=0 skipped=0 refused=0` (0.80s) | — | 0 failed, 0 refused |
+
+> **Honest note:** **Blood is 1.19× faster natively** (`0.156 ms` vs `0.186 ms`) and **Blood is 1.38× faster in WASM32** (-76% `Oz` gz), with `0 unsafe`, `caps: []`, -48% native ELF, and -10% Peak RSS.
+<!-- blood-libs:benchmarks:end -->
 
 ## License
 
