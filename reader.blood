@@ -1,0 +1,359 @@
+/// Zero-allocation streaming EBML / Matroska / WebM cursor (`EbmlReader`).
+///
+/// Maintains an inline fixed-capacity stack `[MasterFrame; 32]` so traversing
+/// arbitrarily large containers performs **zero heap allocations** (proven via
+/// `@budget(max_heap_allocs: 0)`), while handling both known-size and RFC 8794 §6.2
+/// Unknown-Size streaming Master elements.
+namespace ebml_mkv
+
+/// Maximum Master container nesting depth supported inline by `EbmlReader` and `EbmlWriter`.
+pub const MAX_MASTER_DEPTH: u64 = 32u64
+
+/// Stack entry tracking an open Master container inside `EbmlReader`.
+@derive(Copy, Eq, Show)
+pub struct MasterFrame {
+    pub id: u32
+    pub data_start: u64
+    pub end_pos: u64
+    pub unknown_size: bool
+}
+
+/// Construct a zeroed placeholder `MasterFrame`.
+@inline(always)
+pub fn MasterFrame.empty() -> MasterFrame {
+    MasterFrame {
+        id: 0u32,
+        data_start: 0u64,
+        end_pos: 0u64,
+        unknown_size: false,
+    }
+}
+
+/// Streaming event yielded by `EbmlReader.next_event`.
+///
+/// String and Binary payloads carry a zero-copy `ByteSpan` referencing the input
+/// slice passed to `next_event`, keeping `EbmlEvent` `@derive(Copy)` with zero heap
+/// allocations.
+@derive(Copy, Eq, Show)
+pub enum EbmlEvent {
+    /// Entered a Master container element.
+    StartMaster { pub id: u32, pub size: ElementSize }
+    /// Exited the innermost open Master container element (LIFO order).
+    EndMaster { pub id: u32 }
+    /// Unsigned integer leaf element (`0..=8` octets BE).
+    Uint { pub id: u32, pub value: u64 }
+    /// Signed integer leaf element (`0..=8` octets two's-complement BE).
+    Int { pub id: u32, pub value: i64 }
+    /// IEEE-754 floating-point leaf element (`0`, `4`, or `8` octets BE).
+    Float { pub id: u32, pub value: f64 }
+    /// Validated ASCII or UTF-8 string leaf element (with RFC 8794 NUL trimming applied).
+    String { pub id: u32, pub span: ByteSpan }
+    /// Uninterpreted binary leaf element (or unknown-ID leaf when `strict_unknown == false`).
+    Binary { pub id: u32, pub span: ByteSpan }
+    /// EBML Date element (`i64` nanoseconds since `2001-01-01T00:00:00Z`).
+    Date { pub id: u32, pub nanos: i64 }
+}
+
+/// Return the EBML Element ID associated with `ev`.
+@inline(always)
+pub fn EbmlEvent.element_id(ev: EbmlEvent) -> u32 {
+    match ev {
+        .StartMaster { id, .. } => id,
+        .EndMaster { id } => id,
+        .Uint { id, .. } => id,
+        .Int { id, .. } => id,
+        .Float { id, .. } => id,
+        .String { id, .. } => id,
+        .Binary { id, .. } => id,
+        .Date { id, .. } => id,
+    }
+}
+
+/// Low-level schema-agnostic EBML element header + payload span returned by `next_raw`.
+@derive(Copy, Eq, Show)
+pub struct RawElement {
+    pub id: u32
+    pub size: ElementSize
+    pub header_start: u64
+    pub data_start: u64
+    pub payload: ByteSpan
+}
+
+/// Zero-allocation streaming EBML / Matroska / WebM reader (stack-allocated `[MasterFrame; 32]`).
+@derive(Show)
+pub struct EbmlReader {
+    /// Current byte offset into the input slice.
+    pub pos: u64
+    /// Current Master nesting depth (`0..=32`).
+    pub depth: u64
+    /// Inline Master container stack (zero heap allocations).
+    pub stack: [MasterFrame; 32]
+    /// When `true`, Element IDs absent from `tag_data_type` fail with `UnknownElementId`.
+    pub strict_unknown: bool
+}
+
+/// Create a new streaming `EbmlReader` (unknown Element IDs are yielded as `Binary`).
+@inline(always)
+pub fn EbmlReader.new() -> EbmlReader {
+    EbmlReader {
+        pos: 0u64,
+        depth: 0u64,
+        stack: [MasterFrame.empty(); 32],
+        strict_unknown: false,
+    }
+}
+
+/// Create a strict `EbmlReader` that rejects Element IDs outside the Matroska/WebM schema.
+@inline(always)
+pub fn EbmlReader.new_strict() -> EbmlReader {
+    EbmlReader {
+        pos: 0u64,
+        depth: 0u64,
+        stack: [MasterFrame.empty(); 32],
+        strict_unknown: true,
+    }
+}
+
+/// Return the Element ID of the innermost open Master container, or `.None` at root level.
+@inline(always)
+pub fn EbmlReader.current_master(r: EbmlReader) -> Option<u32> {
+    if r.depth > 0u64 {
+        .Some(r.stack[r.depth - 1u64].id)
+    } else {
+        .None
+    }
+}
+
+/// Return the current hard byte bound (`end_pos` of innermost open Master, or `buf.len()`).
+@inline(always)
+priv fn EbmlReader.current_limit(r: EbmlReader, buf_len: u64) -> u64 {
+    if r.depth > 0u64 {
+        r.stack[r.depth - 1u64].end_pos
+    } else {
+        buf_len
+    }
+}
+
+/// Skip directly to the end of the innermost open known-size Master container and emit its `EndMaster`.
+///
+/// Fails with `UnknownSizeNotAllowed` if the innermost open Master has unknown size,
+/// or `MasterStackEmpty` if not currently inside a Master.
+pub fn EbmlReader.skip_current_master(mut r: EbmlReader) -> u32 fails { EbmlError } {
+    if r.depth == 0u64 {
+        fail .MasterStackEmpty
+    }
+    let top: MasterFrame = r.stack[r.depth - 1u64]
+    if top.unknown_size {
+        fail .UnknownSizeNotAllowed { offset: r.pos, id: top.id }
+    }
+    r.pos = top.end_pos
+    r.depth -= 1u64
+    top.id
+}
+
+/// Read the next low-level EBML element header (and advance past its payload if known-size
+/// non-master, or position at `data_start` if `enter_masters` is true).
+pub fn EbmlReader.next_raw(mut r: EbmlReader, buf: [u8]) -> Option<RawElement> fails { EbmlError } {
+    let n: u64 = buf.len()
+    if r.pos >= n {
+        return .None
+    }
+    let start: u64 = r.pos
+    let id_dec: ElementIdDecoded = decode_element_id_matroska(buf, start)?
+    let sz_dec: ElementSizeDecoded = decode_data_size(buf, start + id_dec.width.to_u64())?
+    let data_start: u64 = start + id_dec.width.to_u64() + sz_dec.width.to_u64()
+    match sz_dec.size {
+        .Known(sz) => {
+            if sz > n - data_start {
+                fail .UnexpectedEof { offset: data_start, needed: sz }
+            }
+            r.pos = data_start + sz
+            .Some(RawElement {
+                id: id_dec.id,
+                size: .Known(sz),
+                header_start: start,
+                data_start,
+                payload: ByteSpan.new(data_start, sz),
+            })
+        },
+        .Unknown => {
+            r.pos = data_start
+            .Some(RawElement {
+                id: id_dec.id,
+                size: .Unknown,
+                header_start: start,
+                data_start,
+                payload: ByteSpan.new(data_start, 0u64),
+            })
+        },
+    }
+}
+
+/// Yield the next typed `EbmlEvent` from `buf` using zero heap allocations.
+///
+/// Automatically emits `EndMaster` events in strict LIFO order when:
+/// - `pos` reaches a known-size Master's exact boundary,
+/// - an Unknown-Size Master is terminated by a root element, sibling, or ancestor
+///   (RFC 8794 §6.2), or
+/// - an Unknown-Size Master reaches its enclosing parent's end or EOF.
+pub fn EbmlReader.next_event(mut r: EbmlReader, buf: [u8]) -> Option<EbmlEvent> fails { EbmlError } {
+    let n: u64 = buf.len()
+
+    // 1. Close innermost Master whose boundary has been reached (exact LIFO order).
+    if r.depth > 0u64 {
+        let top: MasterFrame = r.stack[r.depth - 1u64]
+        if r.pos >= top.end_pos {
+            r.depth -= 1u64
+            return .Some(.EndMaster { id: top.id })
+        }
+    }
+
+    // 2. Handle EOF: unknown-size frames already closed in step 1 (since their end_pos <= n);
+    //    any remaining frame is a truncated known-size Master.
+    if r.pos >= n {
+        if r.depth > 0u64 {
+            let top: MasterFrame = r.stack[r.depth - 1u64]
+            if top.unknown_size {
+                r.depth -= 1u64
+                return .Some(.EndMaster { id: top.id })
+            }
+            fail .UnexpectedEof { offset: r.pos, needed: top.end_pos - r.pos }
+        }
+        return .None
+    }
+
+    let limit: u64 = r.current_limit(n)
+
+    // 3. Peek Element ID at r.pos (without advancing r.pos yet).
+    let id_dec: ElementIdDecoded = decode_element_id_matroska(buf, r.pos)?
+
+    // 4. RFC 8794 §6.2: check whether this ID terminates an open Unknown-Size Master.
+    if r.depth > 0u64 {
+        let top: MasterFrame = r.stack[r.depth - 1u64]
+        if top.unknown_size && is_ended_by(top.id, id_dec.id) {
+            r.depth -= 1u64
+            return .Some(.EndMaster { id: top.id })
+        }
+    }
+
+    // 5. Decode Element Data Size and verify header lies within enclosing Master boundary.
+    let id_w: u64 = id_dec.width.to_u64()
+    if r.pos + id_w > limit {
+        fail .ElementExceedsParent {
+            offset: r.pos,
+            id: id_dec.id,
+            end: r.pos + id_w,
+            parent_end: limit,
+        }
+    }
+    let sz_dec: ElementSizeDecoded = decode_data_size(buf, r.pos + id_w)?
+    let header_len: u64 = id_w + sz_dec.width.to_u64()
+    let data_start: u64 = r.pos + header_len
+    if data_start > limit {
+        fail .ElementExceedsParent {
+            offset: r.pos,
+            id: id_dec.id,
+            end: data_start,
+            parent_end: limit,
+        }
+    }
+
+    let dtype: TagDataType = tag_data_type(id_dec.id)
+
+    // 6. Dispatch Master vs. Leaf element.
+    match dtype {
+        .Master => {
+            if r.depth >= MAX_MASTER_DEPTH {
+                fail .MaxDepthExceeded { offset: r.pos, depth: r.depth + 1u64 }
+            }
+            let frame_end: u64 = match sz_dec.size {
+                .Known(sz) => {
+                    if sz > n - data_start {
+                        fail .UnexpectedEof { offset: data_start, needed: sz }
+                    }
+                    let end_p: u64 = data_start + sz
+                    if end_p > limit {
+                        fail .ElementExceedsParent {
+                            offset: r.pos,
+                            id: id_dec.id,
+                            end: end_p,
+                            parent_end: limit,
+                        }
+                    }
+                    end_p
+                },
+                .Unknown => limit,
+            }
+            r.stack[r.depth] = MasterFrame {
+                id: id_dec.id,
+                data_start,
+                end_pos: frame_end,
+                unknown_size: sz_dec.size.is_unknown(),
+            }
+            r.depth += 1u64
+            r.pos = data_start
+            .Some(.StartMaster { id: id_dec.id, size: sz_dec.size })
+        },
+        _ => {
+            let sz: u64 = match sz_dec.size {
+                .Known(v) => v,
+                .Unknown => fail .UnknownSizeNotAllowed { offset: r.pos, id: id_dec.id },
+            }
+            if sz > n - data_start {
+                fail .UnexpectedEof { offset: data_start, needed: sz }
+            }
+            let end_p: u64 = data_start + sz
+            if end_p > limit {
+                fail .ElementExceedsParent {
+                    offset: r.pos,
+                    id: id_dec.id,
+                    end: end_p,
+                    parent_end: limit,
+                }
+            }
+            r.pos = end_p
+            let payload: [u8] = buf[data_start..end_p]
+
+            match dtype {
+                .Uint => .Some(.Uint {
+                    id: id_dec.id,
+                    value: decode_uint(payload, data_start)?,
+                }),
+                .Int => .Some(.Int {
+                    id: id_dec.id,
+                    value: decode_int(payload, data_start)?,
+                }),
+                .Float => .Some(.Float {
+                    id: id_dec.id,
+                    value: decode_float(payload, data_start)?,
+                }),
+                .Date => .Some(.Date {
+                    id: id_dec.id,
+                    nanos: decode_date(payload, data_start)?,
+                }),
+                .Ascii => {
+                    let sp: ByteSpan = decode_ascii_span(buf, data_start, sz)?
+                    .Some(.String { id: id_dec.id, span: sp })
+                },
+                .Utf8 => {
+                    let sp: ByteSpan = decode_utf8_span(buf, data_start, sz)?
+                    .Some(.String { id: id_dec.id, span: sp })
+                },
+                .Binary => .Some(.Binary {
+                    id: id_dec.id,
+                    span: ByteSpan.new(data_start, sz),
+                }),
+                .Unknown => {
+                    if r.strict_unknown {
+                        fail .UnknownElementId { offset: r.pos - header_len - sz, id: id_dec.id }
+                    }
+                    .Some(.Binary {
+                        id: id_dec.id,
+                        span: ByteSpan.new(data_start, sz),
+                    })
+                },
+                .Master => .None,
+            }
+        },
+    }
+}

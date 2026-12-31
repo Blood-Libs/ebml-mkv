@@ -1,0 +1,16 @@
+/// Pure Blood zero-allocation binary wire codec for EBML (RFC 8794 — Extensible
+/// Binary Meta Language) and Matroska (`.mkv`/`.mka`) / WebM (RFC 9559) containers:
+/// VINT Element IDs & Data Sizes with 256-byte LUT width decoding, Unknown-Size
+/// streaming Masters, all EBML primitive types (Uint, Int, Float, Date, ASCII,
+/// UTF-8, Binary), 100+ official Matroska/WebM Element IDs, zero-allocation
+/// streaming `EbmlReader` (`[MasterFrame; 32]`), `SimpleBlock`/`Block` parser
+/// with Xiph/Fixed-Size/EBML lacing, high-level `probe_matroska`, and canonical
+/// single-pass `EbmlWriter`.
+/// Zero capabilities (`caps: []`), zero `unsafe`, zero external dependencies,
+/// freestanding `wasm32-unknown-unknown` compatible.
+Package {
+    name: "ebml_mkv"
+    version: "0.1.0"
+    src: "."
+    caps: []
+}

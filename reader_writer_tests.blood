@@ -1,0 +1,664 @@
+/// Unit and integration tests for `EbmlWriter`, `EbmlReader`, Unknown-Size streaming,
+/// `SimpleBlock` / `Block` & Xiph / Fixed-Size / EBML lacing, `probe_matroska`, and
+/// comprehensive error handling.
+namespace ebml_mkv
+
+priv fn build_sample_webm_container() -> Vec<u8> fails { EbmlError } {
+    let w: EbmlWriter = EbmlWriter.with_capacity(2048u64)
+    w.write_ebml_header("webm", 4u64, 2u64)?
+
+    w.begin_master(ID_SEGMENT)?
+    w.begin_master(ID_INFO)?
+    w.write_uint(ID_TIMESTAMP_SCALE, 1_000_000u64)?
+    w.write_float_f64(ID_DURATION, 120.5f64)?
+    w.write_date(ID_DATE_UTC, 788_918_400_000_000_000i64)?
+    w.write_utf8(ID_TITLE, "Blood EBML Sample")?
+    w.write_utf8(ID_MUXING_APP, "ebml_mkv-0.1.0")?
+    w.write_utf8(ID_WRITING_APP, "blood-v0.0.26")?
+    w.end_master(ID_INFO)?
+
+    w.begin_master(ID_TRACKS)?
+    // Track 1: VP9 Video 1920x1080
+    w.begin_master(ID_TRACK_ENTRY)?
+    w.write_uint(ID_TRACK_NUMBER, 1u64)?
+    w.write_uint(ID_TRACK_UID, 1001u64)?
+    w.write_uint(ID_TRACK_TYPE, TRACK_TYPE_VIDEO.to_u64())?
+    w.write_uint(ID_FLAG_ENABLED, 1u64)?
+    w.write_uint(ID_FLAG_DEFAULT, 1u64)?
+    w.write_uint(ID_DEFAULT_DURATION, 33_333_333u64)?
+    w.write_ascii(ID_LANGUAGE, "und")?
+    w.write_ascii(ID_CODEC_ID, "V_VP9")?
+    w.begin_master(ID_VIDEO)?
+    w.write_uint(ID_PIXEL_WIDTH, 1920u64)?
+    w.write_uint(ID_PIXEL_HEIGHT, 1080u64)?
+    w.write_uint(ID_DISPLAY_WIDTH, 1920u64)?
+    w.write_uint(ID_DISPLAY_HEIGHT, 1080u64)?
+    w.end_master(ID_VIDEO)?
+    w.end_master(ID_TRACK_ENTRY)?
+
+    // Track 2: Opus Audio 48000 Hz 2ch 16-bit
+    w.begin_master(ID_TRACK_ENTRY)?
+    w.write_uint(ID_TRACK_NUMBER, 2u64)?
+    w.write_uint(ID_TRACK_UID, 1002u64)?
+    w.write_uint(ID_TRACK_TYPE, TRACK_TYPE_AUDIO.to_u64())?
+    w.write_ascii(ID_LANGUAGE, "eng")?
+    w.write_ascii(ID_CODEC_ID, "A_OPUS")?
+    let opus_head: [u8; 19] = [
+        0x4Fu8, 0x70u8, 0x75u8, 0x73u8, 0x48u8, 0x65u8, 0x61u8, 0x64u8,
+        0x01u8, 0x02u8, 0x38u8, 0x01u8, 0x80u8, 0xBBu8, 0x00u8, 0x00u8,
+        0x00u8, 0x00u8, 0x00u8,
+    ]
+    w.write_binary(ID_CODEC_PRIVATE, opus_head)?
+    w.begin_master(ID_AUDIO)?
+    w.write_float_f32(ID_SAMPLING_FREQUENCY, 48000.0f32)?
+    w.write_uint(ID_CHANNELS, 2u64)?
+    w.write_uint(ID_BIT_DEPTH, 16u64)?
+    w.end_master(ID_AUDIO)?
+    w.end_master(ID_TRACK_ENTRY)?
+
+    // Track 3: WebVTT Subtitle
+    w.begin_master(ID_TRACK_ENTRY)?
+    w.write_uint(ID_TRACK_NUMBER, 3u64)?
+    w.write_uint(ID_TRACK_UID, 1003u64)?
+    w.write_uint(ID_TRACK_TYPE, TRACK_TYPE_SUBTITLE.to_u64())?
+    w.write_utf8(ID_NAME, "Portuguese Subtitles")?
+    w.write_ascii(ID_LANGUAGE, "por")?
+    w.write_ascii(ID_CODEC_ID, "D_WEBVTT/SUBTITLES")?
+    w.end_master(ID_TRACK_ENTRY)?
+    w.end_master(ID_TRACKS)?
+
+    // Cues with 2 CuePoints
+    w.begin_master(ID_CUES)?
+    let c: u64 = 0u64
+    while c < 2u64 {
+        w.begin_master(ID_CUE_POINT)?
+        w.write_uint(ID_CUE_TIME, c * 1000u64)?
+        w.begin_master(ID_CUE_TRACK_POSITIONS)?
+        w.write_uint(ID_CUE_TRACK, 1u64)?
+        w.write_uint(ID_CUE_CLUSTER_POSITION, 512u64 + c * 256u64)?
+        w.end_master(ID_CUE_TRACK_POSITIONS)?
+        w.end_master(ID_CUE_POINT)?
+        c += 1u64
+    }
+    w.end_master(ID_CUES)?
+
+    // Cluster 0 with SimpleBlocks + BlockGroup + Void
+    w.begin_master(ID_CLUSTER)?
+    w.write_uint(ID_TIMESTAMP, 0u64)?
+    w.write_simple_block(1u64, 0i16, 0x80u8, [0x11u8, 0x22u8, 0x33u8, 0x44u8])?
+    w.write_simple_block(2u64, 20i16, 0x00u8, [0xAAu8, 0xBBu8, 0xCCu8])?
+    w.begin_master(ID_BLOCK_GROUP)?
+    w.write_block(1u64, 33i16, 0x00u8, [0x55u8, 0x66u8, 0x77u8, 0x88u8, 0x99u8])?
+    w.write_uint(ID_BLOCK_DURATION, 33u64)?
+    w.write_int(ID_REFERENCE_BLOCK, -33i64)?
+    w.end_master(ID_BLOCK_GROUP)?
+    w.write_void(12u64)?
+    w.end_master(ID_CLUSTER)?
+
+    // Cluster 1 with negative timecode offset SimpleBlock
+    w.begin_master(ID_CLUSTER)?
+    w.write_uint(ID_TIMESTAMP, 1000u64)?
+    w.write_simple_block(1u64, -10i16, 0x81u8, [0xDEu8, 0xADu8])?
+    w.end_master(ID_CLUSTER)?
+
+    w.end_master(ID_SEGMENT)?
+    w.finish()?
+}
+
+test "full_webm_roundtrip_writer_reader_and_probe" {
+    let bytes: Vec<u8> = build_sample_webm_container()?
+    let wire: [u8] = bytes.view_of()
+    let info: MatroskaInfo = probe_matroska(wire)?
+
+    assert info.ebml_version == 1u64
+    assert info.ebml_read_version == 1u64
+    assert info.doc_type == "webm"
+    assert info.doc_type_version == 4u64
+    assert info.doc_type_read_version == 2u64
+    assert info.timestamp_scale == 1_000_000u64
+    assert info.duration == .Some(120.5f64)
+    assert info.date_utc == .Some(788_918_400_000_000_000i64)
+    assert info.title == "Blood EBML Sample"
+    assert info.muxing_app == "ebml_mkv-0.1.0"
+    assert info.writing_app == "blood-v0.0.26"
+    assert info.tracks.len() == 3u64
+    assert info.tracks[0u64].track_number == 1u64
+    assert info.tracks[0u64].track_type == TRACK_TYPE_VIDEO
+    assert info.tracks[0u64].codec_id == "V_VP9"
+    assert info.tracks[0u64].pixel_width == 1920u64
+    assert info.tracks[0u64].pixel_height == 1080u64
+    assert info.tracks[1u64].track_number == 2u64
+    assert info.tracks[1u64].track_type == TRACK_TYPE_AUDIO
+    assert info.tracks[1u64].codec_id == "A_OPUS"
+    assert info.tracks[1u64].sampling_frequency.to_bits() == 48000.0f64.to_bits()
+    assert info.tracks[1u64].channels == 2u64
+    assert info.tracks[1u64].bit_depth == 16u64
+    assert info.tracks[1u64].codec_private_len == 19u64
+    assert info.tracks[2u64].track_number == 3u64
+    assert info.tracks[2u64].track_type == TRACK_TYPE_SUBTITLE
+    assert info.tracks[2u64].language == "por"
+    assert info.tracks[2u64].name == "Portuguese Subtitles"
+    assert info.cue_count == 2u64
+    assert info.cluster_count == 2u64
+    assert info.simple_block_count == 3u64
+    assert info.block_group_count == 1u64
+    assert info.total_block_count == 4u64
+
+    // Verify balanced StartMaster/EndMaster and signed ReferenceBlock via streaming EbmlReader
+    let r: EbmlReader = EbmlReader.new_strict()
+    let starts: u64 = 0u64
+    let ends: u64 = 0u64
+    let saw_ref_block: bool = false
+    loop {
+        let .Some(ev) = r.next_event(wire)? else { break }
+        match ev {
+            .StartMaster { .. } => starts += 1u64,
+            .EndMaster { .. } => ends += 1u64,
+            .Int { id, value } => {
+                if id == ID_REFERENCE_BLOCK {
+                    assert value == -33i64
+                    saw_ref_block = true
+                }
+            },
+            _ => (),
+        }
+    }
+    assert starts == ends
+    assert starts > 10u64
+    assert saw_ref_block
+    assert r.pos == wire.len()
+    assert r.depth == 0u64
+}
+
+test "writer_canonical_backpatch_across_size_thresholds_and_fixed_width" {
+    // Canonical master exceeding 126 bytes triggers multi-byte size expansion shift
+    let w: EbmlWriter = EbmlWriter.new()
+    w.begin_master(ID_SEGMENT)?
+    w.begin_master(ID_CLUSTER)?
+    w.write_uint(ID_TIMESTAMP, 500u64)?
+    let big: Vec<u8> = Vec.with_capacity<u8>(300u64)
+    let i: u64 = 0u64
+    while i < 300u64 {
+        big.push((i & 0xFFu64).to_u8())
+        i += 1u64
+    }
+    w.write_simple_block(1u64, 0i16, 0x80u8, big.view_of())?
+    w.end_master(ID_CLUSTER)?
+    w.end_master(ID_SEGMENT)?
+    let wire1: Vec<u8> = w.finish()?
+
+    // Fixed 4-byte & 8-byte master backpatch produces semantically identical event stream
+    let wf: EbmlWriter = EbmlWriter.new()
+    wf.begin_master_fixed(ID_SEGMENT, 8u8)?
+    wf.begin_master_fixed(ID_CLUSTER, 4u8)?
+    wf.write_uint(ID_TIMESTAMP, 500u64)?
+    wf.write_simple_block(1u64, 0i16, 0x80u8, big.view_of())?
+    wf.end_master(ID_CLUSTER)?
+    wf.end_master(ID_SEGMENT)?
+    let wire2: Vec<u8> = wf.finish()?
+
+    assert wire2.len() > wire1.len()
+    let info1: MatroskaInfo = probe_matroska(wire1.view_of())?
+    let info2: MatroskaInfo = probe_matroska(wire2.view_of())?
+    assert info1.cluster_count == 1u64 && info2.cluster_count == 1u64
+    assert info1.simple_block_count == 1u64 && info2.simple_block_count == 1u64
+}
+
+test "unknown_size_streaming_segment_and_clusters" {
+    let w: EbmlWriter = EbmlWriter.new()
+    w.write_ebml_header("matroska", 4u64, 2u64)?
+    w.begin_master_unknown(ID_SEGMENT)?
+
+    w.begin_master_unknown(ID_CLUSTER)?
+    w.write_uint(ID_TIMESTAMP, 0u64)?
+    w.write_void(4u64)?
+    w.write_simple_block(1u64, 0i16, 0x80u8, [1u8, 2u8, 3u8])?
+    w.end_master(ID_CLUSTER)?
+
+    w.begin_master_unknown(ID_CLUSTER)?
+    w.write_uint(ID_TIMESTAMP, 2000u64)?
+    w.write_simple_block(1u64, 15i16, 0x00u8, [4u8, 5u8])?
+    w.end_master(ID_CLUSTER)?
+
+    w.end_master(ID_SEGMENT)?
+    let wire: Vec<u8> = w.finish()?
+
+    let r: EbmlReader = EbmlReader.new_strict()
+    let seq: Vec<u32> = []
+    let end_seq: Vec<u32> = []
+    loop {
+        let .Some(ev) = r.next_event(wire.view_of())? else { break }
+        match ev {
+            .StartMaster { id, size } => {
+                if id == ID_SEGMENT || id == ID_CLUSTER {
+                    assert size.is_unknown()
+                }
+                seq.push(id)
+            },
+            .EndMaster { id } => end_seq.push(id),
+            _ => (),
+        }
+    }
+    assert seq.len() == 4u64
+    assert seq[0u64] == ID_EBML
+    assert seq[1u64] == ID_SEGMENT
+    assert seq[2u64] == ID_CLUSTER
+    assert seq[3u64] == ID_CLUSTER
+    // LIFO closure: EBML ends, then Cluster 0 ends when Cluster 1 starts,
+    // then at EOF Cluster 1 ends followed by Segment!
+    assert end_seq.len() == 4u64
+    assert end_seq[0u64] == ID_EBML
+    assert end_seq[1u64] == ID_CLUSTER
+    assert end_seq[2u64] == ID_CLUSTER
+    assert end_seq[3u64] == ID_SEGMENT
+}
+
+test "unknown_size_child_inside_known_size_parent_closes_at_parent_boundary" {
+    let w: EbmlWriter = EbmlWriter.new()
+    w.begin_master(ID_SEGMENT)?
+    w.begin_master_unknown(ID_CLUSTER)?
+    w.write_uint(ID_TIMESTAMP, 42u64)?
+    w.end_master(ID_CLUSTER)?
+    w.end_master(ID_SEGMENT)?
+    let wire: Vec<u8> = w.finish()?
+
+    let r: EbmlReader = EbmlReader.new_strict()
+    let ends: Vec<u32> = []
+    loop {
+        let .Some(ev) = r.next_event(wire.view_of())? else { break }
+        match ev {
+            .EndMaster { id } => ends.push(id),
+            _ => (),
+        }
+    }
+    assert ends.len() == 2u64
+    assert ends[0u64] == ID_CLUSTER
+    assert ends[1u64] == ID_SEGMENT
+}
+
+test "empty_master_and_skip_current_master" {
+    let w: EbmlWriter = EbmlWriter.new()
+    w.begin_master(ID_SEGMENT)?
+    w.begin_master(ID_INFO)?
+    w.end_master(ID_INFO)?
+    w.begin_master(ID_CLUSTER)?
+    w.write_uint(ID_TIMESTAMP, 99u64)?
+    w.write_simple_block(1u64, 0i16, 0x80u8, [1u8, 2u8, 3u8, 4u8])?
+    w.end_master(ID_CLUSTER)?
+    w.end_master(ID_SEGMENT)?
+    let wire: Vec<u8> = w.finish()?
+
+    let r: EbmlReader = EbmlReader.new_strict()
+    assert r.next_event(wire.view_of())? is .Some(.StartMaster { id: 0x1853_8067u32, .. })
+    assert r.next_event(wire.view_of())? is .Some(.StartMaster { id: 0x1549_A966u32, .. })
+    // Empty Info immediately closes
+    assert r.next_event(wire.view_of())? is .Some(.EndMaster { id: 0x1549_A966u32 })
+    // Enter Cluster and skip it directly
+    assert r.next_event(wire.view_of())? is .Some(.StartMaster { id: 0x1F43_B675u32, .. })
+    assert r.current_master() == .Some(ID_CLUSTER)
+    let skipped: u32 = r.skip_current_master()?
+    assert skipped == ID_CLUSTER
+    // Segment closes cleanly next
+    assert r.next_event(wire.view_of())? is .Some(.EndMaster { id: 0x1853_8067u32 })
+    assert r.next_event(wire.view_of())? is .None
+}
+
+test "simple_block_unlaced_and_block_flags" {
+    let payload: Vec<u8> = encode_block_payload(130u64, -45i16, 0x89u8, [0xCAu8, 0xFEu8, 0xBAu8, 0xBEu8])?
+    let sb: SimpleBlockView = parse_simple_block(payload.view_of())?
+    assert sb.track_number == 130u64
+    assert sb.timecode_offset == -45i16
+    assert sb.keyframe
+    assert sb.invisible
+    assert sb.discardable
+    assert sb.lacing == .None
+    assert sb.frame_count == 1u16
+    assert std.bytes.eq(sb.payload_slice(payload.view_of()), [0xCAu8, 0xFEu8, 0xBAu8, 0xBEu8])
+
+    let it: LaceFrameIter = sb.frames()
+    let .Some(f0) = it.next(payload.view_of())? else { assert false }
+    assert std.bytes.eq(f0.slice(payload.view_of()), [0xCAu8, 0xFEu8, 0xBAu8, 0xBEu8])
+    assert it.next(payload.view_of())? == .None
+
+    // Same bytes parsed as Block (0xA1): keyframe & discardable are NOT defined on Block
+    let blk: SimpleBlockView = parse_block(payload.view_of())?
+    assert !blk.keyframe
+    assert !blk.discardable
+    assert blk.invisible
+    assert !blk.is_simple_block
+}
+
+test "simple_block_xiph_fixed_and_ebml_lacing" {
+    // 1. Xiph lacing with frames of lengths 0, 255, 512, 17 (spans multiple 0xFF bytes!)
+    let f0: Vec<u8> = []
+    let f1: Vec<u8> = Vec.with_capacity<u8>(255u64)
+    let f2: Vec<u8> = Vec.with_capacity<u8>(512u64)
+    let f3: Vec<u8> = Vec.with_capacity<u8>(17u64)
+    let i: u64 = 0u64
+    while i < 255u64 { f1.push(0x11u8); i += 1u64 }
+    i = 0u64
+    while i < 512u64 { f2.push(0x22u8); i += 1u64 }
+    i = 0u64
+    while i < 17u64 { f3.push(0x33u8); i += 1u64 }
+
+    let xiph_frames: Vec<Vec<u8>> = [f0, f1.clone(), f2.clone(), f3.clone()]
+    let xiph_raw: Vec<u8> = encode_laced_block_payload(1u64, 10i16, 0x80u8, .Xiph, xiph_frames)?
+    let xv: SimpleBlockView = parse_simple_block(xiph_raw.view_of())?
+    assert xv.lacing == .Xiph
+    assert xv.frame_count == 4u16
+    let xit: LaceFrameIter = xv.frames()
+    let .Some(xf0) = xit.next(xiph_raw.view_of())? else { assert false }
+    let .Some(xf1) = xit.next(xiph_raw.view_of())? else { assert false }
+    let .Some(xf2) = xit.next(xiph_raw.view_of())? else { assert false }
+    let .Some(xf3) = xit.next(xiph_raw.view_of())? else { assert false }
+    assert xit.next(xiph_raw.view_of())? == .None
+    assert xf0.len == 0u64
+    assert std.bytes.eq(xf1.slice(xiph_raw.view_of()), f1.view_of())
+    assert std.bytes.eq(xf2.slice(xiph_raw.view_of()), f2.view_of())
+    assert std.bytes.eq(xf3.slice(xiph_raw.view_of()), f3.view_of())
+
+    // 2. Fixed-Size lacing: 3 frames of 4 bytes each
+    let fixed_frames: Vec<Vec<u8>> = [
+        [1u8, 2u8, 3u8, 4u8],
+        [5u8, 6u8, 7u8, 8u8],
+        [9u8, 10u8, 11u8, 12u8],
+    ]
+    let fixed_raw: Vec<u8> = encode_laced_block_payload(2u64, 20i16, 0x00u8, .FixedSize, fixed_frames)?
+    let fv: SimpleBlockView = parse_simple_block(fixed_raw.view_of())?
+    assert fv.lacing == .FixedSize
+    assert fv.frame_count == 3u16
+    let fit: LaceFrameIter = fv.frames()
+    let .Some(ff0) = fit.next(fixed_raw.view_of())? else { assert false }
+    let .Some(ff1) = fit.next(fixed_raw.view_of())? else { assert false }
+    let .Some(ff2) = fit.next(fixed_raw.view_of())? else { assert false }
+    assert fit.next(fixed_raw.view_of())? == .None
+    assert std.bytes.eq(ff0.slice(fixed_raw.view_of()), [1u8, 2u8, 3u8, 4u8])
+    assert std.bytes.eq(ff1.slice(fixed_raw.view_of()), [5u8, 6u8, 7u8, 8u8])
+    assert std.bytes.eq(ff2.slice(fixed_raw.view_of()), [9u8, 10u8, 11u8, 12u8])
+
+    // 3. EBML lacing (RFC 9559 §10.3.3: sizes 800, 500, 1000 -> deltas -300, remainder 1000)
+    let e0: Vec<u8> = Vec.with_capacity<u8>(800u64)
+    let e1: Vec<u8> = Vec.with_capacity<u8>(500u64)
+    let e2: Vec<u8> = Vec.with_capacity<u8>(1000u64)
+    i = 0u64
+    while i < 800u64 { e0.push(0xA1u8); i += 1u64 }
+    i = 0u64
+    while i < 500u64 { e1.push(0xB2u8); i += 1u64 }
+    i = 0u64
+    while i < 1000u64 { e2.push(0xC3u8); i += 1u64 }
+    let ebml_frames: Vec<Vec<u8>> = [e0.clone(), e1.clone(), e2.clone()]
+    let ebml_raw: Vec<u8> = encode_laced_block_payload(1u64, 30i16, 0x80u8, .Ebml, ebml_frames)?
+    let ev: SimpleBlockView = parse_simple_block(ebml_raw.view_of())?
+    assert ev.lacing == .Ebml
+    assert ev.frame_count == 3u16
+    let eit: LaceFrameIter = ev.frames()
+    let .Some(ef0) = eit.next(ebml_raw.view_of())? else { assert false }
+    let .Some(ef1) = eit.next(ebml_raw.view_of())? else { assert false }
+    let .Some(ef2) = eit.next(ebml_raw.view_of())? else { assert false }
+    assert eit.next(ebml_raw.view_of())? == .None
+    assert std.bytes.eq(ef0.slice(ebml_raw.view_of()), e0.view_of())
+    assert std.bytes.eq(ef1.slice(ebml_raw.view_of()), e1.view_of())
+    assert std.bytes.eq(ef2.slice(ebml_raw.view_of()), e2.view_of())
+}
+
+test "reader_and_writer_error_paths" {
+    // Unknown size on leaf element (Timestamp = 0xE7, size = 0xFF Unknown)
+    let bad_leaf: [u8; 2] = [0xE7u8, 0xFFu8]
+    let r1: EbmlReader = EbmlReader.new()
+    assert (try r1.next_event(bad_leaf)) == .Err(.UnknownSizeNotAllowed { offset: 0u64, id: ID_TIMESTAMP })
+
+    // Child element exceeding enclosing Master boundary
+    // Info (0x1549A966) size 2, child TimestampScale (0x2AD7B1) size 4 (exceeds parent!)
+    let bad_parent: [u8; 11] = [
+        0x15u8, 0x49u8, 0xA9u8, 0x66u8, 0x82u8,
+        0x2Au8, 0xD7u8, 0xB1u8, 0x81u8, 0x01u8, 0x00u8,
+    ]
+    let r2: EbmlReader = EbmlReader.new()
+    assert r2.next_event(bad_parent)? is .Some(.StartMaster { id: 0x1549_A966u32, .. })
+    assert (try r2.next_event(bad_parent)).is_err()
+
+    // Strict mode rejects unknown Element ID (0x81 is valid VINT ID not in Matroska schema)
+    let unk_elem: [u8; 3] = [0x81u8, 0x81u8, 0x42u8]
+    let rs: EbmlReader = EbmlReader.new_strict()
+    assert (try rs.next_event(unk_elem)) == .Err(.UnknownElementId { offset: 0u64, id: 0x81u32 })
+    // Non-strict yields it as Binary
+    let rl: EbmlReader = EbmlReader.new()
+    assert rl.next_event(unk_elem)? is .Some(.Binary { id: 0x81u32, .. })
+
+    // Max depth > 32 rejected (33 nested known-size Master elements)
+    let deep: std.bytes.Bytes = std.bytes.Bytes.with_capacity(260u64)
+    let d: u64 = 0u64
+    while d < 33u64 {
+        encode_element_id(ID_CLUSTER, mut deep)?
+        let inner_bytes: u64 = (32u64 - d) * 6u64
+        encode_data_size_fixed(inner_bytes, 2u8, mut deep)?
+        d += 1u64
+    }
+    let rd: EbmlReader = EbmlReader.new()
+    let hit_depth_err: bool = false
+    loop {
+        let res: std.Result<Option<EbmlEvent>, EbmlError> = try rd.next_event(deep.view_of())
+        match res {
+            .Ok(.Some(_)) => (),
+            .Ok(.None) => break,
+            .Err(.MaxDepthExceeded { .. }) => { hit_depth_err = true; break },
+            .Err(_) => break,
+        }
+    }
+    assert hit_depth_err
+
+    // Writer errors: MasterStackEmpty, MismatchedMasterEnd, UnclosedMaster
+    let w1: EbmlWriter = EbmlWriter.new()
+    assert (try w1.end_master(ID_INFO)) == .Err(.MasterStackEmpty)
+    w1.begin_master(ID_INFO)?
+    assert (try w1.end_master(ID_CLUSTER)) == .Err(.MismatchedMasterEnd { expected: ID_INFO, got: ID_CLUSTER })
+    assert (try w1.finish()) == .Err(.UnclosedMaster { id: ID_INFO })
+
+    // Malformed SimpleBlock / Lacing errors
+    assert (try parse_simple_block([])).is_err()
+    assert (try parse_simple_block([0x80u8, 0u8, 0u8, 0u8])).is_err() // track 0
+    assert (try parse_simple_block([0x81u8, 0u8, 0u8])).is_err() // truncated flags
+    // FixedSize lacing with 2 frames and 3 payload bytes -> InvalidLacing
+    assert (try parse_simple_block([0x81u8, 0u8, 0u8, 0x04u8, 0x01u8, 1u8, 2u8, 3u8])).is_err()
+}
+
+test "writer_zero_byte_uint_and_float_roundtrip" {
+    let w: EbmlWriter = EbmlWriter.new()
+    w.begin_master(ID_INFO)?
+    w.write_uint_empty(ID_TIMESTAMP_SCALE)?
+    w.write_float_zero(ID_DURATION)?
+    w.end_master(ID_INFO)?
+    let wire: Vec<u8> = w.finish()?
+
+    let r: EbmlReader = EbmlReader.new_strict()
+    assert r.next_event(wire.view_of())? is .Some(.StartMaster { id: 0x1549_A966u32, .. })
+    assert r.next_event(wire.view_of())? is .Some(.Uint { id: 0x2A_D7B1u32, value: 0u64 })
+    let .Some(.Float { id, value }) = r.next_event(wire.view_of())? else { assert false }
+    assert id == ID_DURATION && value.to_bits() == 0u64
+    assert r.next_event(wire.view_of())? is .Some(.EndMaster { id: 0x1549_A966u32 })
+    assert r.next_event(wire.view_of())? is .None
+}
+
+test "seekhead_tags_chapters_and_attachments_roundtrip" {
+    let w: EbmlWriter = EbmlWriter.with_capacity(1024u64)
+    w.write_ebml_header("matroska", 4u64, 2u64)?
+    w.begin_master(ID_SEGMENT)?
+
+    // SeekHead
+    w.begin_master(ID_SEEK_HEAD)?
+    w.begin_master(ID_SEEK)?
+    w.write_binary(ID_SEEK_ID, [0x15u8, 0x49u8, 0xA9u8, 0x66u8])?
+    w.write_uint(ID_SEEK_POSITION, 64u64)?
+    w.end_master(ID_SEEK)?
+    w.end_master(ID_SEEK_HEAD)?
+
+    // Tags
+    w.begin_master(ID_TAGS)?
+    w.begin_master(ID_TAG)?
+    w.begin_master(ID_TARGETS)?
+    w.write_uint(ID_TARGET_TYPE_VALUE, 50u64)?
+    w.write_ascii(ID_TARGET_TYPE, "MOVIE")?
+    w.end_master(ID_TARGETS)?
+    w.begin_master(ID_SIMPLE_TAG)?
+    w.write_utf8(ID_TAG_NAME, "ENCODER")?
+    w.write_ascii(ID_TAG_LANGUAGE, "und")?
+    w.write_utf8(ID_TAG_STRING, "ebml_mkv")?
+    w.end_master(ID_SIMPLE_TAG)?
+    w.end_master(ID_TAG)?
+    w.end_master(ID_TAGS)?
+
+    // Chapters
+    w.begin_master(ID_CHAPTERS)?
+    w.begin_master(ID_EDITION_ENTRY)?
+    w.write_uint(ID_EDITION_UID, 1u64)?
+    w.begin_master(ID_CHAPTER_ATOM)?
+    w.write_uint(ID_CHAPTER_UID, 100u64)?
+    w.write_uint(ID_CHAPTER_TIME_START, 0u64)?
+    w.write_uint(ID_CHAPTER_TIME_END, 60_000_000_000u64)?
+    w.begin_master(ID_CHAPTER_DISPLAY)?
+    w.write_utf8(ID_CHAP_STRING, "Intro")?
+    w.write_ascii(ID_CHAP_LANGUAGE, "eng")?
+    w.end_master(ID_CHAPTER_DISPLAY)?
+    w.end_master(ID_CHAPTER_ATOM)?
+    w.end_master(ID_EDITION_ENTRY)?
+    w.end_master(ID_CHAPTERS)?
+
+    // Attachments
+    w.begin_master(ID_ATTACHMENTS)?
+    w.begin_master(ID_ATTACHED_FILE)?
+    w.write_utf8(ID_FILE_NAME, "cover.png")?
+    w.write_ascii(ID_FILE_MEDIA_TYPE, "image/png")?
+    w.write_binary(ID_FILE_DATA, [0x89u8, 0x50u8, 0x4Eu8, 0x47u8])?
+    w.write_uint(ID_FILE_UID, 999u64)?
+    w.end_master(ID_ATTACHED_FILE)?
+    w.end_master(ID_ATTACHMENTS)?
+
+    w.end_master(ID_SEGMENT)?
+    let wire: Vec<u8> = w.finish()?
+
+    let r: EbmlReader = EbmlReader.new_strict()
+    let starts: u64 = 0u64
+    let ends: u64 = 0u64
+    let strings: u64 = 0u64
+    loop {
+        let .Some(ev) = r.next_event(wire.view_of())? else { break }
+        match ev {
+            .StartMaster { .. } => starts += 1u64,
+            .EndMaster { .. } => ends += 1u64,
+            .String { .. } => strings += 1u64,
+            _ => (),
+        }
+    }
+    assert starts == ends
+    assert starts == 14u64
+    assert strings == 9u64
+}
+
+test "next_raw_low_level_iteration" {
+    let w: EbmlWriter = EbmlWriter.new()
+    w.write_uint(0x81u32, 7u64)?
+    w.write_binary(0x4080u32, [0xAAu8, 0xBBu8])?
+    w.begin_master_unknown(ID_SEGMENT)?
+    w.write_uint(ID_TIMESTAMP, 123u64)?
+    w.end_master(ID_SEGMENT)?
+    let wire: Vec<u8> = w.finish()?
+
+    let r: EbmlReader = EbmlReader.new()
+    let .Some(e0) = r.next_raw(wire.view_of())? else { assert false }
+    assert e0.id == 0x81u32 && e0.size == .Known(1u64)
+    let .Some(e1) = r.next_raw(wire.view_of())? else { assert false }
+    assert e1.id == 0x4080u32 && std.bytes.eq(e1.payload.slice(wire.view_of()), [0xAAu8, 0xBBu8])
+    let .Some(e2) = r.next_raw(wire.view_of())? else { assert false }
+    assert e2.id == ID_SEGMENT && e2.size == .Unknown
+    let .Some(e3) = r.next_raw(wire.view_of())? else { assert false }
+    assert e3.id == ID_TIMESTAMP && decode_uint(e3.payload.slice(wire.view_of()), 0u64)? == 123u64
+    assert r.next_raw(wire.view_of())? == .None
+}
+
+test "unknown_size_nested_close_on_root_and_sibling" {
+    let w: EbmlWriter = EbmlWriter.new()
+    w.begin_master_unknown(ID_SEGMENT)?
+    w.begin_master_unknown(ID_CLUSTER)?
+    w.begin_master_unknown(ID_BLOCK_GROUP)?
+    w.write_block(1u64, 0i16, 0u8, [1u8, 2u8])?
+    w.end_master(ID_BLOCK_GROUP)?
+    // Sibling SimpleBlock inside Cluster must close BlockGroup first!
+    w.write_simple_block(1u64, 10i16, 0x80u8, [3u8, 4u8])?
+    w.end_master(ID_CLUSTER)?
+    w.end_master(ID_SEGMENT)?
+    // Root EBML element must close Cluster then Segment in LIFO order!
+    w.write_ebml_header("webm", 4u64, 2u64)?
+    let wire: Vec<u8> = w.finish()?
+
+    let r: EbmlReader = EbmlReader.new_strict()
+    let ends: Vec<u32> = []
+    loop {
+        let .Some(ev) = r.next_event(wire.view_of())? else { break }
+        match ev {
+            .EndMaster { id } => ends.push(id),
+            _ => (),
+        }
+    }
+    assert ends.len() == 4u64
+    assert ends[0u64] == ID_BLOCK_GROUP
+    assert ends[1u64] == ID_CLUSTER
+    assert ends[2u64] == ID_SEGMENT
+    assert ends[3u64] == ID_EBML
+}
+
+test "simple_block_lacing_edge_cases_and_errors" {
+    // Xiph lacing exact 255-byte frame requires [0xFF, 0x00] encoding
+    let f255: Vec<u8> = Vec.with_capacity<u8>(255u64)
+    let i: u64 = 0u64
+    while i < 255u64 { f255.push(0x5Au8); i += 1u64 }
+    let xiph2: Vec<u8> = encode_laced_block_payload(1u64, 0i16, 0x80u8, .Xiph, [f255.clone(), [0x99u8]])?
+    // Header: track(1) + tc(2) + flags(1) + count(1) + [0xFF, 0x00]
+    assert xiph2[5u64] == 0xFFu8 && xiph2[6u64] == 0x00u8
+    let xv: SimpleBlockView = parse_simple_block(xiph2.view_of())?
+    let xit: LaceFrameIter = xv.frames()
+    let .Some(sp0) = xit.next(xiph2.view_of())? else { assert false }
+    let .Some(sp1) = xit.next(xiph2.view_of())? else { assert false }
+    assert sp0.len == 255u64 && sp1.len == 1u64 && xit.next(xiph2.view_of())? == .None
+
+    // Single-frame laced block (frame_count == 1 in Xiph/Fixed/EBML)
+    let single_xiph: Vec<u8> = encode_laced_block_payload(1u64, 0i16, 0u8, .Xiph, [[7u8, 8u8]])?
+    let sv: SimpleBlockView = parse_simple_block(single_xiph.view_of())?
+    assert sv.frame_count == 1u16 && sv.payload.len == 2u64
+
+    // Invalid lacing: EBML negative running frame size (first=10, delta=-20 -> -10 < 0)
+    // Track=1(0x81), tc=0, flags=0x06(EBML), count=2(3 frames), size0=10(0x8A), delta=-20(biased=63-20=43 -> 0xAB)
+    let bad_ebml: [u8; 10] = [0x81u8, 0u8, 0u8, 0x06u8, 0x02u8, 0x8Au8, 0xABu8, 1u8, 2u8, 3u8]
+    assert (try parse_simple_block(bad_ebml)).is_err()
+
+    // Invalid lacing: Xiph table truncated mid-0xFF sequence
+    let bad_xiph: [u8; 7] = [0x81u8, 0u8, 0u8, 0x02u8, 0x01u8, 0xFFu8, 0xFFu8]
+    assert (try parse_simple_block(bad_xiph)).is_err()
+
+    // Writer encode_laced_block_payload rejects mismatched FixedSize lengths & empty frame list
+    assert (try encode_laced_block_payload(1u64, 0i16, 0u8, .FixedSize, [[1u8], [1u8, 2u8]])).is_err()
+    let empty_frames: Vec<Vec<u8>> = []
+    assert (try encode_laced_block_payload(1u64, 0i16, 0u8, .Xiph, empty_frames)).is_err()
+}
+
+test "writer_depth_limit_and_fixed_width_overflow" {
+    let w: EbmlWriter = EbmlWriter.new()
+    let d: u64 = 0u64
+    while d < 32u64 {
+        w.begin_master(ID_CLUSTER)?
+        d += 1u64
+    }
+    assert w.depth() == 32u64
+    assert (try w.begin_master(ID_CLUSTER)) == .Err(.MaxDepthExceeded { offset: w.len(), depth: 33u64 })
+    while d > 0u64 {
+        w.end_master(ID_CLUSTER)?
+        d -= 1u64
+    }
+    let wire: Vec<u8> = w.finish()?
+    assert wire.len() > 0u64
+
+    // Fixed 1-byte width overflows if body >= 127 bytes
+    let wf: EbmlWriter = EbmlWriter.new()
+    wf.begin_master_fixed(ID_INFO, 1u8)?
+    wf.write_void(127u64)?
+    assert (try wf.end_master(ID_INFO)).is_err()
+}

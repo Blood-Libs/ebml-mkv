@@ -1,0 +1,1026 @@
+/// RFC 8794 EBML + RFC 9559 Matroska / WebM Element ID schema table (100+ official IDs),
+/// O(1) `tag_data_type` / parent / unknown-size termination helpers, zero-allocation
+/// `SimpleBlock` / `Block` + Xiph / Fixed-Size / EBML lacing decoder (`SimpleBlockView`
+/// and `LaceFrameIter`), and high-level `probe_matroska` container inspector.
+namespace ebml_mkv
+
+/// EBML Element Data Type (RFC 8794 §7).
+@derive(Copy, Eq, Show)
+pub enum TagDataType {
+    /// Master container element holding child EBML elements.
+    Master
+    /// Big-endian unsigned integer (`0..=8` octets).
+    Uint
+    /// Big-endian two's-complement signed integer (`0..=8` octets).
+    Int
+    /// IEEE-754 floating-point number (`0`, `4`, or `8` octets).
+    Float
+    /// Printable ASCII string (`0x20..=0x7E`, NUL-padded; RFC 8794 §7.5).
+    Ascii
+    /// UTF-8 Unicode string (NUL-padded; RFC 8794 §7.6).
+    Utf8
+    /// Uninterpreted binary octets (RFC 8794 §7.7).
+    Binary
+    /// Signed 64-bit nanoseconds since `2001-01-01T00:00:00Z` (RFC 8794 §7.3).
+    Date
+    /// Element ID not present in the built-in EBML/Matroska/WebM schema table.
+    Unknown
+}
+
+// ---------------------------------------------------------------------------
+// EBML Header & Global Element IDs (RFC 8794)
+// ---------------------------------------------------------------------------
+
+pub const ID_EBML: u32 = 0x1A45_DFA3u32
+pub const ID_EBML_VERSION: u32 = 0x4286u32
+pub const ID_EBML_READ_VERSION: u32 = 0x42F7u32
+pub const ID_EBML_MAX_ID_LENGTH: u32 = 0x42F2u32
+pub const ID_EBML_MAX_SIZE_LENGTH: u32 = 0x42F3u32
+pub const ID_DOC_TYPE: u32 = 0x4282u32
+pub const ID_DOC_TYPE_VERSION: u32 = 0x4287u32
+pub const ID_DOC_TYPE_READ_VERSION: u32 = 0x4285u32
+pub const ID_DOC_TYPE_EXTENSION: u32 = 0x4281u32
+pub const ID_DOC_TYPE_EXTENSION_NAME: u32 = 0x4283u32
+pub const ID_DOC_TYPE_EXTENSION_VERSION: u32 = 0x4284u32
+
+pub const ID_VOID: u32 = 0xECu32
+pub const ID_CRC32: u32 = 0xBFu32
+
+// ---------------------------------------------------------------------------
+// Segment & SeekHead (RFC 9559)
+// ---------------------------------------------------------------------------
+
+pub const ID_SEGMENT: u32 = 0x1853_8067u32
+pub const ID_SEEK_HEAD: u32 = 0x114D_9B74u32
+pub const ID_SEEK: u32 = 0x4DBBu32
+pub const ID_SEEK_ID: u32 = 0x53ABu32
+pub const ID_SEEK_POSITION: u32 = 0x53ACu32
+
+// ---------------------------------------------------------------------------
+// Segment Info (RFC 9559)
+// ---------------------------------------------------------------------------
+
+pub const ID_INFO: u32 = 0x1549_A966u32
+pub const ID_SEGMENT_UUID: u32 = 0x73A4u32
+pub const ID_SEGMENT_FILENAME: u32 = 0x7384u32
+pub const ID_PREV_UUID: u32 = 0x3CB923u32
+pub const ID_NEXT_UUID: u32 = 0x3EB923u32
+pub const ID_TIMESTAMP_SCALE: u32 = 0x2A_D7B1u32
+pub const ID_DURATION: u32 = 0x4489u32
+pub const ID_DATE_UTC: u32 = 0x4461u32
+pub const ID_TITLE: u32 = 0x7BA9u32
+pub const ID_MUXING_APP: u32 = 0x4D80u32
+pub const ID_WRITING_APP: u32 = 0x5741u32
+
+// ---------------------------------------------------------------------------
+// Tracks, Video & Audio (RFC 9559)
+// ---------------------------------------------------------------------------
+
+pub const ID_TRACKS: u32 = 0x1654_AE6Bu32
+pub const ID_TRACK_ENTRY: u32 = 0xAEu32
+pub const ID_TRACK_NUMBER: u32 = 0xD7u32
+pub const ID_TRACK_UID: u32 = 0x73C5u32
+pub const ID_TRACK_TYPE: u32 = 0x83u32
+pub const ID_FLAG_ENABLED: u32 = 0xB9u32
+pub const ID_FLAG_DEFAULT: u32 = 0x88u32
+pub const ID_FLAG_FORCED: u32 = 0x55AAu32
+pub const ID_FLAG_HEARING_IMPAIRED: u32 = 0x55ABu32
+pub const ID_FLAG_LACING: u32 = 0x9Cu32
+pub const ID_MIN_CACHE: u32 = 0x6DE7u32
+pub const ID_MAX_CACHE: u32 = 0x6DF8u32
+pub const ID_DEFAULT_DURATION: u32 = 0x23_E383u32
+pub const ID_MAX_BLOCK_ADDITION_ID: u32 = 0x55EEu32
+pub const ID_NAME: u32 = 0x536Eu32
+pub const ID_LANGUAGE: u32 = 0x22_B59Cu32
+pub const ID_LANGUAGE_BCP47: u32 = 0x22_B59Du32
+pub const ID_CODEC_ID: u32 = 0x86u32
+pub const ID_CODEC_PRIVATE: u32 = 0x63A2u32
+pub const ID_CODEC_NAME: u32 = 0x25_8688u32
+pub const ID_CODEC_DELAY: u32 = 0x56AAu32
+pub const ID_SEEK_PRE_ROLL: u32 = 0x56BBu32
+pub const ID_CONTENT_ENCODINGS: u32 = 0x6D80u32
+pub const ID_CONTENT_ENCODING: u32 = 0x6240u32
+pub const ID_CONTENT_ENCODING_ORDER: u32 = 0x5031u32
+pub const ID_CONTENT_ENCODING_SCOPE: u32 = 0x5032u32
+pub const ID_CONTENT_ENCODING_TYPE: u32 = 0x5033u32
+pub const ID_CONTENT_COMPRESSION: u32 = 0x5034u32
+pub const ID_CONTENT_ENCRYPTION: u32 = 0x5035u32
+
+pub const ID_VIDEO: u32 = 0xE0u32
+pub const ID_FLAG_INTERLACED: u32 = 0x9Au32
+pub const ID_FIELD_ORDER: u32 = 0x9Du32
+pub const ID_STEREO_MODE: u32 = 0x53B8u32
+pub const ID_ALPHA_MODE: u32 = 0x53C0u32
+pub const ID_PIXEL_WIDTH: u32 = 0xB0u32
+pub const ID_PIXEL_HEIGHT: u32 = 0xBAu32
+pub const ID_PIXEL_CROP_BOTTOM: u32 = 0x54AAu32
+pub const ID_PIXEL_CROP_TOP: u32 = 0x54BBu32
+pub const ID_PIXEL_CROP_LEFT: u32 = 0x54CCu32
+pub const ID_PIXEL_CROP_RIGHT: u32 = 0x54DDu32
+pub const ID_DISPLAY_WIDTH: u32 = 0x54B0u32
+pub const ID_DISPLAY_HEIGHT: u32 = 0x54BAu32
+pub const ID_DISPLAY_UNIT: u32 = 0x54B2u32
+pub const ID_COLOUR: u32 = 0x55B0u32
+pub const ID_MATRIX_COEFFICIENTS: u32 = 0x55B1u32
+pub const ID_BITS_PER_CHANNEL: u32 = 0x55B2u32
+pub const ID_RANGE: u32 = 0x55B9u32
+pub const ID_TRANSFER_CHARACTERISTICS: u32 = 0x55BAu32
+pub const ID_PRIMARIES: u32 = 0x55BBu32
+
+pub const ID_AUDIO: u32 = 0xE1u32
+pub const ID_SAMPLING_FREQUENCY: u32 = 0xB5u32
+pub const ID_OUTPUT_SAMPLING_FREQUENCY: u32 = 0x78B5u32
+pub const ID_CHANNELS: u32 = 0x9Fu32
+pub const ID_BIT_DEPTH: u32 = 0x6264u32
+
+// ---------------------------------------------------------------------------
+// Cues (RFC 9559)
+// ---------------------------------------------------------------------------
+
+pub const ID_CUES: u32 = 0x1C53_BB6Bu32
+pub const ID_CUE_POINT: u32 = 0xBBu32
+pub const ID_CUE_TIME: u32 = 0xB3u32
+pub const ID_CUE_TRACK_POSITIONS: u32 = 0xB7u32
+pub const ID_CUE_TRACK: u32 = 0xF7u32
+pub const ID_CUE_CLUSTER_POSITION: u32 = 0xF1u32
+pub const ID_CUE_RELATIVE_POSITION: u32 = 0xF0u32
+pub const ID_CUE_DURATION: u32 = 0xB2u32
+pub const ID_CUE_BLOCK_NUMBER: u32 = 0x5378u32
+pub const ID_CUE_CODEC_STATE: u32 = 0xEAu32
+
+// ---------------------------------------------------------------------------
+// Cluster & Blocks (RFC 9559)
+// ---------------------------------------------------------------------------
+
+pub const ID_CLUSTER: u32 = 0x1F43_B675u32
+pub const ID_TIMESTAMP: u32 = 0xE7u32
+pub const ID_POSITION: u32 = 0xA7u32
+pub const ID_PREV_SIZE: u32 = 0xABu32
+pub const ID_SIMPLE_BLOCK: u32 = 0xA3u32
+pub const ID_BLOCK_GROUP: u32 = 0xA0u32
+pub const ID_BLOCK: u32 = 0xA1u32
+pub const ID_BLOCK_ADDITIONS: u32 = 0x75A1u32
+pub const ID_BLOCK_MORE: u32 = 0xA6u32
+pub const ID_BLOCK_ADD_ID: u32 = 0xEEu32
+pub const ID_BLOCK_ADDITIONAL: u32 = 0xA5u32
+pub const ID_BLOCK_DURATION: u32 = 0x9Bu32
+pub const ID_REFERENCE_PRIORITY: u32 = 0xFAu32
+pub const ID_REFERENCE_BLOCK: u32 = 0xFBu32
+pub const ID_CODEC_STATE: u32 = 0xA4u32
+pub const ID_DISCARD_PADDING: u32 = 0x75A2u32
+
+// ---------------------------------------------------------------------------
+// Tags, Chapters & Attachments (RFC 9559)
+// ---------------------------------------------------------------------------
+
+pub const ID_TAGS: u32 = 0x1254_C367u32
+pub const ID_TAG: u32 = 0x7373u32
+pub const ID_TARGETS: u32 = 0x63C0u32
+pub const ID_TARGET_TYPE_VALUE: u32 = 0x68CAu32
+pub const ID_TARGET_TYPE: u32 = 0x63CAu32
+pub const ID_TAG_TRACK_UID: u32 = 0x63C5u32
+pub const ID_SIMPLE_TAG: u32 = 0x67C8u32
+pub const ID_TAG_NAME: u32 = 0x45A3u32
+pub const ID_TAG_LANGUAGE: u32 = 0x447Au32
+pub const ID_TAG_DEFAULT: u32 = 0x4484u32
+pub const ID_TAG_STRING: u32 = 0x4487u32
+pub const ID_TAG_BINARY: u32 = 0x4485u32
+
+pub const ID_CHAPTERS: u32 = 0x1043_A770u32
+pub const ID_EDITION_ENTRY: u32 = 0x45B9u32
+pub const ID_EDITION_UID: u32 = 0x45BCu32
+pub const ID_CHAPTER_ATOM: u32 = 0xB6u32
+pub const ID_CHAPTER_UID: u32 = 0x73C4u32
+pub const ID_CHAPTER_TIME_START: u32 = 0x91u32
+pub const ID_CHAPTER_TIME_END: u32 = 0x92u32
+pub const ID_CHAPTER_DISPLAY: u32 = 0x80u32
+pub const ID_CHAP_STRING: u32 = 0x85u32
+pub const ID_CHAP_LANGUAGE: u32 = 0x437Cu32
+
+pub const ID_ATTACHMENTS: u32 = 0x1941_A469u32
+pub const ID_ATTACHED_FILE: u32 = 0x61A7u32
+pub const ID_FILE_DESCRIPTION: u32 = 0x467Eu32
+pub const ID_FILE_NAME: u32 = 0x466Eu32
+pub const ID_FILE_MEDIA_TYPE: u32 = 0x4660u32
+pub const ID_FILE_DATA: u32 = 0x465Cu32
+pub const ID_FILE_UID: u32 = 0x46AEu32
+
+// ---------------------------------------------------------------------------
+// Matroska TrackType Constants (RFC 9559 §5.1.4.1.4)
+// ---------------------------------------------------------------------------
+
+pub const TRACK_TYPE_VIDEO: u8 = 1u8
+pub const TRACK_TYPE_AUDIO: u8 = 2u8
+pub const TRACK_TYPE_COMPLEX: u8 = 3u8
+pub const TRACK_TYPE_LOGO: u8 = 16u8
+pub const TRACK_TYPE_SUBTITLE: u8 = 17u8
+pub const TRACK_TYPE_BUTTONS: u8 = 18u8
+pub const TRACK_TYPE_CONTROL: u8 = 32u8
+pub const TRACK_TYPE_METADATA: u8 = 33u8
+
+/// Sentinel parent ID for root-level elements (`EBML`, `Segment`).
+pub const PARENT_ROOT: u32 = 0u32
+/// Sentinel parent ID for global elements (`Void`, `CRC-32`) allowed at any level.
+pub const PARENT_GLOBAL: u32 = 0xFFFF_FFFFu32
+/// Sentinel parent ID for unknown elements outside the built-in schema.
+pub const PARENT_UNKNOWN: u32 = 0xFFFF_FFFEu32
+
+/// O(1) lookup of the EBML/Matroska/WebM `TagDataType` for any Element ID.
+@inline(always)
+pub fn tag_data_type(id: u32) -> TagDataType {
+    match id {
+        // Master elements
+        0x1A45_DFA3u32 | 0x4281u32 | 0x1853_8067u32 | 0x114D_9B74u32 | 0x4DBBu32
+        | 0x1549_A966u32 | 0x1654_AE6Bu32 | 0xAEu32 | 0x6D80u32 | 0x6240u32
+        | 0x5034u32 | 0x5035u32 | 0xE0u32 | 0x55B0u32 | 0xE1u32
+        | 0x1C53_BB6Bu32 | 0xBBu32 | 0xB7u32 | 0x1F43_B675u32 | 0xA0u32
+        | 0x75A1u32 | 0xA6u32 | 0x1254_C367u32 | 0x7373u32 | 0x63C0u32
+        | 0x67C8u32 | 0x1043_A770u32 | 0x45B9u32 | 0xB6u32 | 0x80u32
+        | 0x1941_A469u32 | 0x61A7u32 => .Master,
+
+        // Unsigned integers
+        0x4286u32 | 0x42F7u32 | 0x42F2u32 | 0x42F3u32 | 0x4287u32 | 0x4285u32
+        | 0x4284u32 | 0x53ACu32 | 0x2A_D7B1u32 | 0xD7u32 | 0x73C5u32 | 0x83u32
+        | 0xB9u32 | 0x88u32 | 0x55AAu32 | 0x55ABu32 | 0x9Cu32 | 0x6DE7u32
+        | 0x6DF8u32 | 0x23_E383u32 | 0x55EEu32 | 0x56AAu32 | 0x56BBu32
+        | 0x5031u32 | 0x5032u32 | 0x5033u32 | 0x9Au32 | 0x9Du32 | 0x53B8u32
+        | 0x53C0u32 | 0xB0u32 | 0xBAu32 | 0x54AAu32 | 0x54BBu32 | 0x54CCu32
+        | 0x54DDu32 | 0x54B0u32 | 0x54BAu32 | 0x54B2u32 | 0x55B1u32 | 0x55B2u32
+        | 0x55B9u32 | 0x55BAu32 | 0x55BBu32 | 0x9Fu32 | 0x6264u32 | 0xB3u32
+        | 0xF7u32 | 0xF1u32 | 0xF0u32 | 0xB2u32 | 0x5378u32 | 0xEAu32
+        | 0xE7u32 | 0xA7u32 | 0xABu32 | 0xEEu32 | 0x9Bu32 | 0xFAu32
+        | 0x68CAu32 | 0x63C5u32 | 0x4484u32 | 0x45BCu32 | 0x73C4u32 | 0x91u32
+        | 0x92u32 | 0x46AEu32 => .Uint,
+
+        // Signed integers
+        0xFBu32 | 0x75A2u32 => .Int,
+
+        // Floats
+        0x4489u32 | 0xB5u32 | 0x78B5u32 => .Float,
+
+        // Dates
+        0x4461u32 => .Date,
+
+        // ASCII strings
+        0x4282u32 | 0x4283u32 | 0x22_B59Cu32 | 0x22_B59Du32 | 0x86u32
+        | 0x63CAu32 | 0x447Au32 | 0x437Cu32 | 0x4660u32 => .Ascii,
+
+        // UTF-8 strings
+        0x7384u32 | 0x7BA9u32 | 0x4D80u32 | 0x5741u32 | 0x536Eu32
+        | 0x25_8688u32 | 0x45A3u32 | 0x4487u32 | 0x85u32 | 0x467Eu32
+        | 0x466Eu32 => .Utf8,
+
+        // Binary elements
+        0xECu32 | 0xBFu32 | 0x53ABu32 | 0x73A4u32 | 0x3CB923u32 | 0x3EB923u32
+        | 0x63A2u32 | 0xA3u32 | 0xA1u32 | 0xA5u32 | 0xA4u32 | 0x4485u32
+        | 0x465Cu32 => .Binary,
+
+        _ => .Unknown,
+    }
+}
+
+/// O(1) lookup of the canonical direct parent Element ID in the Matroska/WebM schema.
+///
+/// Returns `PARENT_ROOT` (`0`) for root elements (`EBML`, `Segment`), `PARENT_GLOBAL`
+/// (`0xFFFFFFFF`) for global elements (`Void`, `CRC-32`), and `PARENT_UNKNOWN`
+/// (`0xFFFFFFFE`) for IDs outside the built-in schema.
+@inline(always)
+pub fn expected_parent_id(id: u32) -> u32 {
+    match id {
+        // Root
+        0x1A45_DFA3u32 | 0x1853_8067u32 => PARENT_ROOT,
+        // Global
+        0xECu32 | 0xBFu32 => PARENT_GLOBAL,
+        // Under EBML
+        0x4286u32 | 0x42F7u32 | 0x42F2u32 | 0x42F3u32 | 0x4282u32
+        | 0x4287u32 | 0x4285u32 | 0x4281u32 => ID_EBML,
+        0x4283u32 | 0x4284u32 => ID_DOC_TYPE_EXTENSION,
+        // Under Segment
+        0x114D_9B74u32 | 0x1549_A966u32 | 0x1654_AE6Bu32 | 0x1C53_BB6Bu32
+        | 0x1F43_B675u32 | 0x1254_C367u32 | 0x1043_A770u32 | 0x1941_A469u32 => ID_SEGMENT,
+        // SeekHead
+        0x4DBBu32 => ID_SEEK_HEAD,
+        0x53ABu32 | 0x53ACu32 => ID_SEEK,
+        // Info
+        0x73A4u32 | 0x7384u32 | 0x3CB923u32 | 0x3EB923u32 | 0x2A_D7B1u32
+        | 0x4489u32 | 0x4461u32 | 0x7BA9u32 | 0x4D80u32 | 0x5741u32 => ID_INFO,
+        // Tracks
+        0xAEu32 => ID_TRACKS,
+        0xD7u32 | 0x73C5u32 | 0x83u32 | 0xB9u32 | 0x88u32 | 0x55AAu32 | 0x55ABu32
+        | 0x9Cu32 | 0x6DE7u32 | 0x6DF8u32 | 0x23_E383u32 | 0x55EEu32 | 0x536Eu32
+        | 0x22_B59Cu32 | 0x22_B59Du32 | 0x86u32 | 0x63A2u32 | 0x25_8688u32
+        | 0x56AAu32 | 0x56BBu32 | 0x6D80u32 | 0xE0u32 | 0xE1u32 => ID_TRACK_ENTRY,
+        0x6240u32 => ID_CONTENT_ENCODINGS,
+        0x5031u32 | 0x5032u32 | 0x5033u32 | 0x5034u32 | 0x5035u32 => ID_CONTENT_ENCODING,
+        // Video
+        0x9Au32 | 0x9Du32 | 0x53B8u32 | 0x53C0u32 | 0xB0u32 | 0xBAu32
+        | 0x54AAu32 | 0x54BBu32 | 0x54CCu32 | 0x54DDu32 | 0x54B0u32
+        | 0x54BAu32 | 0x54B2u32 | 0x55B0u32 => ID_VIDEO,
+        0x55B1u32 | 0x55B2u32 | 0x55B9u32 | 0x55BAu32 | 0x55BBu32 => ID_COLOUR,
+        // Audio
+        0xB5u32 | 0x78B5u32 | 0x9Fu32 | 0x6264u32 => ID_AUDIO,
+        // Cues
+        0xBBu32 => ID_CUES,
+        0xB3u32 | 0xB7u32 => ID_CUE_POINT,
+        0xF7u32 | 0xF1u32 | 0xF0u32 | 0xB2u32 | 0x5378u32 | 0xEAu32 => ID_CUE_TRACK_POSITIONS,
+        // Cluster
+        0xE7u32 | 0xA7u32 | 0xABu32 | 0xA3u32 | 0xA0u32 => ID_CLUSTER,
+        0xA1u32 | 0x75A1u32 | 0x9Bu32 | 0xFAu32 | 0xFBu32 | 0xA4u32 | 0x75A2u32 => ID_BLOCK_GROUP,
+        0xA6u32 => ID_BLOCK_ADDITIONS,
+        0xEEu32 | 0xA5u32 => ID_BLOCK_MORE,
+        // Tags
+        0x7373u32 => ID_TAGS,
+        0x63C0u32 | 0x67C8u32 => ID_TAG,
+        0x68CAu32 | 0x63CAu32 | 0x63C5u32 => ID_TARGETS,
+        0x45A3u32 | 0x447Au32 | 0x4484u32 | 0x4487u32 | 0x4485u32 => ID_SIMPLE_TAG,
+        // Chapters
+        0x45B9u32 => ID_CHAPTERS,
+        0x45BCu32 | 0xB6u32 => ID_EDITION_ENTRY,
+        0x73C4u32 | 0x91u32 | 0x92u32 | 0x80u32 => ID_CHAPTER_ATOM,
+        0x85u32 | 0x437Cu32 => ID_CHAPTER_DISPLAY,
+        // Attachments
+        0x61A7u32 => ID_ATTACHMENTS,
+        0x467Eu32 | 0x466Eu32 | 0x4660u32 | 0x465Cu32 | 0x46AEu32 => ID_ATTACHED_FILE,
+        _ => PARENT_UNKNOWN,
+    }
+}
+
+/// Return `true` iff encountering `next_id` terminates an open Unknown-Size Master
+/// `open_master_id` per RFC 8794 §6.2 (root element, same element, sibling, or ancestor).
+@inline(always)
+pub fn is_ended_by(open_master_id: u32, next_id: u32) -> bool {
+    let next_parent: u32 = expected_parent_id(next_id)
+    if next_parent == PARENT_GLOBAL || next_parent == PARENT_UNKNOWN {
+        return false
+    }
+    if next_parent == PARENT_ROOT {
+        return true
+    }
+    if next_id == open_master_id {
+        return true
+    }
+    let open_parent: u32 = expected_parent_id(open_master_id)
+    if open_parent != PARENT_UNKNOWN && open_parent == next_parent {
+        return true
+    }
+    // Check whether `next_id` is an ancestor of `open_master_id` or a sibling of an ancestor.
+    let cur: u32 = open_parent
+    let steps: u64 = 0u64
+    while cur != PARENT_ROOT && cur != PARENT_GLOBAL && cur != PARENT_UNKNOWN && steps < 8u64 {
+        if cur == next_id {
+            return true
+        }
+        let anc_parent: u32 = expected_parent_id(cur)
+        if anc_parent != PARENT_UNKNOWN && anc_parent == next_parent {
+            return true
+        }
+        cur = anc_parent
+        steps += 1u64
+    }
+    false
+}
+
+/// Canonical Matroska / EBML element name for known Element IDs (`"Unknown"` otherwise).
+pub fn tag_name(id: u32) -> str {
+    match id {
+        0x1A45_DFA3u32 => "EBML",
+        0x4286u32 => "EBMLVersion",
+        0x42F7u32 => "EBMLReadVersion",
+        0x42F2u32 => "EBMLMaxIDLength",
+        0x42F3u32 => "EBMLMaxSizeLength",
+        0x4282u32 => "DocType",
+        0x4287u32 => "DocTypeVersion",
+        0x4285u32 => "DocTypeReadVersion",
+        0xECu32 => "Void",
+        0xBFu32 => "CRC32",
+        0x1853_8067u32 => "Segment",
+        0x114D_9B74u32 => "SeekHead",
+        0x4DBBu32 => "Seek",
+        0x53ABu32 => "SeekID",
+        0x53ACu32 => "SeekPosition",
+        0x1549_A966u32 => "Info",
+        0x2A_D7B1u32 => "TimestampScale",
+        0x4489u32 => "Duration",
+        0x4461u32 => "DateUTC",
+        0x7BA9u32 => "Title",
+        0x4D80u32 => "MuxingApp",
+        0x5741u32 => "WritingApp",
+        0x1654_AE6Bu32 => "Tracks",
+        0xAEu32 => "TrackEntry",
+        0xD7u32 => "TrackNumber",
+        0x73C5u32 => "TrackUID",
+        0x83u32 => "TrackType",
+        0xB9u32 => "FlagEnabled",
+        0x88u32 => "FlagDefault",
+        0x23_E383u32 => "DefaultDuration",
+        0x536Eu32 => "Name",
+        0x22_B59Cu32 => "Language",
+        0x86u32 => "CodecID",
+        0x63A2u32 => "CodecPrivate",
+        0xE0u32 => "Video",
+        0xB0u32 => "PixelWidth",
+        0xBAu32 => "PixelHeight",
+        0x54B0u32 => "DisplayWidth",
+        0x54BAu32 => "DisplayHeight",
+        0xE1u32 => "Audio",
+        0xB5u32 => "SamplingFrequency",
+        0x9Fu32 => "Channels",
+        0x6264u32 => "BitDepth",
+        0x1C53_BB6Bu32 => "Cues",
+        0xBBu32 => "CuePoint",
+        0xB3u32 => "CueTime",
+        0xB7u32 => "CueTrackPositions",
+        0xF7u32 => "CueTrack",
+        0xF1u32 => "CueClusterPosition",
+        0xF0u32 => "CueRelativePosition",
+        0x1F43_B675u32 => "Cluster",
+        0xE7u32 => "Timestamp",
+        0xA3u32 => "SimpleBlock",
+        0xA0u32 => "BlockGroup",
+        0xA1u32 => "Block",
+        0x9Bu32 => "BlockDuration",
+        0xFBu32 => "ReferenceBlock",
+        0x75A2u32 => "DiscardPadding",
+        0x1254_C367u32 => "Tags",
+        0x7373u32 => "Tag",
+        0x67C8u32 => "SimpleTag",
+        0x1043_A770u32 => "Chapters",
+        0x1941_A469u32 => "Attachments",
+        _ => "Unknown",
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Allocation SimpleBlock / Block & Lacing Decoder (RFC 9559 §10.2 & §10.3)
+// ---------------------------------------------------------------------------
+
+/// Lacing mode encoded in bits 2..1 of a Matroska `SimpleBlock` / `Block` flags octet.
+@derive(Copy, Eq, Show)
+pub enum LacingMode {
+    /// No lacing (`0b00`): single frame occupying the entire block payload.
+    None
+    /// Xiph lacing (`0b01`): 255-sum frame sizes for frames `0..N-1`, remainder for frame `N-1`.
+    Xiph
+    /// Fixed-size lacing (`0b10`): `N` equal-sized frames (`payload_len % N == 0`).
+    FixedSize
+    /// EBML lacing (`0b11`): unsigned VINT first frame size + range-shifted signed VINT deltas.
+    Ebml
+}
+
+/// Zero-allocation parsed view of a Matroska `SimpleBlock` (`0xA3`) or `Block` (`0xA1`).
+@derive(Copy, Eq, Show)
+pub struct SimpleBlockView {
+    /// Track number (`>= 1`).
+    pub track_number: u64
+    /// Signed 16-bit timestamp relative to the enclosing `Cluster.Timestamp`.
+    pub timecode_offset: i16
+    /// Raw flags octet.
+    pub flags: u8
+    /// Keyframe flag (bit 7; always `false` for `Block` inside `BlockGroup`).
+    pub keyframe: bool
+    /// Invisible frame flag (bit 3).
+    pub invisible: bool
+    /// Lacing mode (bits 2..1).
+    pub lacing: LacingMode
+    /// Discardable flag (bit 0; always `false` for `Block` inside `BlockGroup`).
+    pub discardable: bool
+    /// Number of media frames contained in this block (`1..=256`).
+    pub frame_count: u16
+    /// Offset in the block slice where the lacing size table begins (if laced).
+    pub lacing_table_offset: u64
+    /// Offset in the block slice where the frame data region begins.
+    pub payload_offset: u64
+    /// Byte span of the concatenated frame data region `[payload_offset .. block.len()]`.
+    pub payload: ByteSpan
+    /// `true` for `SimpleBlock` (`0xA3`), `false` for `Block` (`0xA1`).
+    pub is_simple_block: bool
+}
+
+/// Borrow the frame-data payload slice of `v` from the original block bytes `block`.
+@inline(always)
+pub fn SimpleBlockView.payload_slice(v: SimpleBlockView, block: [u8]) -> [u8] from { block } {
+    v.payload.slice(block)
+}
+
+/// Return a zero-allocation iterator over every individual media frame inside `v`.
+@inline(always)
+pub fn SimpleBlockView.frames(v: SimpleBlockView) -> LaceFrameIter {
+    LaceFrameIter {
+        lacing: v.lacing,
+        frame_count: v.frame_count,
+        index: 0u16,
+        table_pos: v.lacing_table_offset,
+        data_pos: v.payload_offset,
+        data_end: v.payload.end(),
+        prev_ebml_size: 0i64,
+        fixed_frame_len: if v.lacing == .FixedSize && v.frame_count > 0u16 {
+            v.payload.len / v.frame_count.to_u64()
+        } else {
+            0u64
+        },
+    }
+}
+
+/// Zero-allocation frame iterator supporting None, Xiph, Fixed-Size, and EBML lacing.
+@derive(Copy, Eq, Show)
+pub struct LaceFrameIter {
+    pub lacing: LacingMode
+    pub frame_count: u16
+    pub index: u16
+    pub table_pos: u64
+    pub data_pos: u64
+    pub data_end: u64
+    pub prev_ebml_size: i64
+    pub fixed_frame_len: u64
+}
+
+/// Yield the next laced media frame as a zero-copy `ByteSpan` into `block`.
+pub fn LaceFrameIter.next(mut it: LaceFrameIter, block: [u8]) -> Option<ByteSpan> fails { EbmlError } {
+    if it.index >= it.frame_count {
+        return .None
+    }
+    let idx: u16 = it.index
+    it.index += 1u16
+
+    match it.lacing {
+        .None => {
+            let sp: ByteSpan = ByteSpan.new(it.data_pos, it.data_end - it.data_pos)
+            it.data_pos = it.data_end
+            .Some(sp)
+        },
+        .FixedSize => {
+            let flen: u64 = it.fixed_frame_len
+            if flen > it.data_end - it.data_pos {
+                fail .InvalidLacing { offset: it.data_pos }
+            }
+            let sp: ByteSpan = ByteSpan.new(it.data_pos, flen)
+            it.data_pos += flen
+            .Some(sp)
+        },
+        .Xiph => {
+            if idx + 1u16 == it.frame_count {
+                let sp: ByteSpan = ByteSpan.new(it.data_pos, it.data_end - it.data_pos)
+                it.data_pos = it.data_end
+                .Some(sp)
+            } else {
+                let flen: u64 = 0u64
+                loop {
+                    if it.table_pos >= it.data_end || it.table_pos >= block.len() {
+                        fail .InvalidLacing { offset: it.table_pos }
+                    }
+                    let b: u8 = block[it.table_pos]
+                    it.table_pos += 1u64
+                    flen += b.to_u64()
+                    if b < 0xFFu8 {
+                        break
+                    }
+                }
+                if flen > it.data_end - it.data_pos {
+                    fail .InvalidLacing { offset: it.data_pos }
+                }
+                let sp: ByteSpan = ByteSpan.new(it.data_pos, flen)
+                it.data_pos += flen
+                .Some(sp)
+            }
+        },
+        .Ebml => {
+            if idx + 1u16 == it.frame_count {
+                let sp: ByteSpan = ByteSpan.new(it.data_pos, it.data_end - it.data_pos)
+                it.data_pos = it.data_end
+                .Some(sp)
+            } else {
+                let flen: u64 = if idx == 0u16 {
+                    let v0: VintDecoded = decode_vint(block, it.table_pos)?
+                    it.table_pos += v0.width.to_u64()
+                    it.prev_ebml_size = v0.value.to_i64()
+                    v0.value
+                } else {
+                    let d: SignedVintDecoded = decode_lacing_svint(block, it.table_pos)?
+                    it.table_pos += d.width.to_u64()
+                    let sz_i: i64 = it.prev_ebml_size + d.value
+                    if sz_i < 0i64 {
+                        fail .InvalidLacing { offset: it.table_pos }
+                    }
+                    it.prev_ebml_size = sz_i
+                    sz_i.to_u64()
+                }
+                if flen > it.data_end - it.data_pos {
+                    fail .InvalidLacing { offset: it.data_pos }
+                }
+                let sp: ByteSpan = ByteSpan.new(it.data_pos, flen)
+                it.data_pos += flen
+                .Some(sp)
+            }
+        },
+    }
+}
+
+priv fn parse_block_inner(block: [u8], is_simple: bool) -> SimpleBlockView fails { EbmlError } {
+    let n: u64 = block.len()
+    let tn: VintDecoded = decode_vint(block, 0u64) catch {
+        _ => fail .InvalidSimpleBlock { offset: 0u64 },
+    }
+    if tn.value == 0u64 {
+        fail .InvalidSimpleBlock { offset: 0u64 }
+    }
+    let pos: u64 = tn.width.to_u64()
+    if n - pos < 3u64 {
+        fail .InvalidSimpleBlock { offset: pos }
+    }
+    let tc: i16 = std.bytes.load_u16_be(block, pos).to_i16()
+    let flags: u8 = block[pos + 2u64]
+    let hdr_end: u64 = pos + 3u64
+
+    let lacing: LacingMode = match (flags >> 1u8) & 0x03u8 {
+        0u8 => .None,
+        1u8 => .Xiph,
+        2u8 => .FixedSize,
+        _ => .Ebml,
+    }
+    let keyframe: bool = is_simple && (flags & 0x80u8) != 0u8
+    let invisible: bool = (flags & 0x08u8) != 0u8
+    let discardable: bool = is_simple && (flags & 0x01u8) != 0u8
+
+    if lacing == .None {
+        return SimpleBlockView {
+            track_number: tn.value,
+            timecode_offset: tc,
+            flags,
+            keyframe,
+            invisible,
+            lacing,
+            discardable,
+            frame_count: 1u16,
+            lacing_table_offset: hdr_end,
+            payload_offset: hdr_end,
+            payload: ByteSpan.new(hdr_end, n - hdr_end),
+            is_simple_block: is_simple,
+        }
+    }
+
+    if hdr_end >= n {
+        fail .InvalidLacing { offset: hdr_end }
+    }
+    let frame_count: u16 = block[hdr_end].to_u16() + 1u16
+    let table_start: u64 = hdr_end + 1u64
+
+    match lacing {
+        .None => SimpleBlockView {
+            track_number: tn.value,
+            timecode_offset: tc,
+            flags,
+            keyframe,
+            invisible,
+            lacing,
+            discardable,
+            frame_count: 1u16,
+            lacing_table_offset: hdr_end,
+            payload_offset: hdr_end,
+            payload: ByteSpan.new(hdr_end, n - hdr_end),
+            is_simple_block: is_simple,
+        },
+        .FixedSize => {
+            let data_len: u64 = n - table_start
+            if data_len % frame_count.to_u64() != 0u64 {
+                fail .InvalidLacing { offset: table_start }
+            }
+            SimpleBlockView {
+                track_number: tn.value,
+                timecode_offset: tc,
+                flags,
+                keyframe,
+                invisible,
+                lacing,
+                discardable,
+                frame_count,
+                lacing_table_offset: table_start,
+                payload_offset: table_start,
+                payload: ByteSpan.new(table_start, data_len),
+                is_simple_block: is_simple,
+            }
+        },
+        .Xiph => {
+            let cur: u64 = table_start
+            let sum: u64 = 0u64
+            let i: u16 = 0u16
+            while i + 1u16 < frame_count {
+                let flen: u64 = 0u64
+                loop {
+                    if cur >= n {
+                        fail .InvalidLacing { offset: cur }
+                    }
+                    let b: u8 = block[cur]
+                    cur += 1u64
+                    flen += b.to_u64()
+                    if b < 0xFFu8 {
+                        break
+                    }
+                    if flen > n {
+                        fail .InvalidLacing { offset: cur }
+                    }
+                }
+                if flen > n - sum {
+                    fail .InvalidLacing { offset: cur }
+                }
+                sum += flen
+                i += 1u16
+            }
+            let data_len: u64 = n - cur
+            if sum > data_len {
+                fail .InvalidLacing { offset: cur }
+            }
+            SimpleBlockView {
+                track_number: tn.value,
+                timecode_offset: tc,
+                flags,
+                keyframe,
+                invisible,
+                lacing,
+                discardable,
+                frame_count,
+                lacing_table_offset: table_start,
+                payload_offset: cur,
+                payload: ByteSpan.new(cur, data_len),
+                is_simple_block: is_simple,
+            }
+        },
+        .Ebml => {
+            let cur: u64 = table_start
+            let sum: u64 = 0u64
+            let prev: i64 = 0i64
+            let i: u16 = 0u16
+            while i + 1u16 < frame_count {
+                let flen: u64 = if i == 0u16 {
+                    let v0: VintDecoded = decode_vint(block, cur) catch {
+                        _ => fail .InvalidLacing { offset: cur },
+                    }
+                    cur += v0.width.to_u64()
+                    if v0.value > n {
+                        fail .InvalidLacing { offset: cur }
+                    }
+                    prev = v0.value.to_i64()
+                    v0.value
+                } else {
+                    let d: SignedVintDecoded = decode_lacing_svint(block, cur) catch {
+                        _ => fail .InvalidLacing { offset: cur },
+                    }
+                    cur += d.width.to_u64()
+                    let next_i: i64 = prev + d.value
+                    if next_i < 0i64 || next_i.to_u64() > n {
+                        fail .InvalidLacing { offset: cur }
+                    }
+                    prev = next_i
+                    next_i.to_u64()
+                }
+                if flen > n - sum {
+                    fail .InvalidLacing { offset: cur }
+                }
+                sum += flen
+                i += 1u16
+            }
+            let data_len: u64 = n - cur
+            if sum > data_len {
+                fail .InvalidLacing { offset: cur }
+            }
+            SimpleBlockView {
+                track_number: tn.value,
+                timecode_offset: tc,
+                flags,
+                keyframe,
+                invisible,
+                lacing,
+                discardable,
+                frame_count,
+                lacing_table_offset: table_start,
+                payload_offset: cur,
+                payload: ByteSpan.new(cur, data_len),
+                is_simple_block: is_simple,
+            }
+        },
+    }
+}
+
+/// Parse and validate a Matroska `SimpleBlock` (`0xA3`) payload with zero heap allocations.
+@inline(always)
+pub fn parse_simple_block(block: [u8]) -> SimpleBlockView fails { EbmlError } {
+    parse_block_inner(block, true)?
+}
+
+/// Parse and validate a Matroska `Block` (`0xA1`, inside `BlockGroup`) payload with zero heap allocations.
+@inline(always)
+pub fn parse_block(block: [u8]) -> SimpleBlockView fails { EbmlError } {
+    parse_block_inner(block, false)?
+}
+
+// ---------------------------------------------------------------------------
+// High-Level Container Probe (`probe_matroska`)
+// ---------------------------------------------------------------------------
+
+/// Owned metadata summary for a single Matroska / WebM `TrackEntry`.
+@derive(Show)
+pub struct TrackInfo {
+    pub track_number: u64
+    pub track_uid: u64
+    pub track_type: u8
+    pub codec_id: str
+    pub language: str
+    pub name: str
+    pub flag_enabled: bool
+    pub flag_default: bool
+    pub default_duration: u64
+    pub pixel_width: u64
+    pub pixel_height: u64
+    pub display_width: u64
+    pub display_height: u64
+    pub sampling_frequency: f64
+    pub channels: u64
+    pub bit_depth: u64
+    pub codec_private_len: u64
+}
+
+/// Construct a default `TrackInfo` with RFC 9559 schema defaults (`flag_enabled = true`, `flag_default = true`).
+pub fn TrackInfo.empty() -> TrackInfo {
+    TrackInfo {
+        track_number: 0u64,
+        track_uid: 0u64,
+        track_type: 0u8,
+        codec_id: "",
+        language: "eng",
+        name: "",
+        flag_enabled: true,
+        flag_default: true,
+        default_duration: 0u64,
+        pixel_width: 0u64,
+        pixel_height: 0u64,
+        display_width: 0u64,
+        display_height: 0u64,
+        sampling_frequency: 0.0f64,
+        channels: 0u64,
+        bit_depth: 0u64,
+        codec_private_len: 0u64,
+    }
+}
+
+/// Owned high-level Matroska / WebM container probe result returned by `probe_matroska`.
+@derive(Show)
+pub struct MatroskaInfo {
+    pub ebml_version: u64
+    pub ebml_read_version: u64
+    pub doc_type: str
+    pub doc_type_version: u64
+    pub doc_type_read_version: u64
+    pub timestamp_scale: u64
+    pub duration: Option<f64>
+    pub date_utc: Option<i64>
+    pub title: str
+    pub muxing_app: str
+    pub writing_app: str
+    pub tracks: Vec<TrackInfo>
+    pub cue_count: u64
+    pub cluster_count: u64
+    pub simple_block_count: u64
+    pub block_group_count: u64
+    pub total_block_count: u64
+}
+
+priv fn span_to_owned_str(buf: [u8], sp: ByteSpan) -> str fails { EbmlError } {
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(sp.len)
+    b.push_bytes(sp.slice(buf))
+    b.into_str() catch {
+        std.Malformed { .. } => fail .InvalidUtf8 { offset: sp.start },
+    }
+}
+
+/// Probe a complete Matroska / WebM byte stream and extract EBML header fields,
+/// Segment `Info`, all `TrackEntry` descriptors, and Cue / Cluster / Block counts.
+pub fn probe_matroska(data: [u8]) -> MatroskaInfo fails { EbmlError } {
+    let info: MatroskaInfo = MatroskaInfo {
+        ebml_version: 1u64,
+        ebml_read_version: 1u64,
+        doc_type: "",
+        doc_type_version: 1u64,
+        doc_type_read_version: 1u64,
+        timestamp_scale: 1_000_000u64,
+        duration: .None,
+        date_utc: .None,
+        title: "",
+        muxing_app: "",
+        writing_app: "",
+        tracks: [],
+        cue_count: 0u64,
+        cluster_count: 0u64,
+        simple_block_count: 0u64,
+        block_group_count: 0u64,
+        total_block_count: 0u64,
+    }
+    let r: EbmlReader = EbmlReader.new()
+    let in_track: bool = false
+    let cur_track: TrackInfo = TrackInfo.empty()
+
+    loop {
+        let .Some(ev) = r.next_event(data)? else { break }
+        match ev {
+            .StartMaster { id, .. } => {
+                if id == ID_TRACK_ENTRY {
+                    in_track = true
+                    cur_track = TrackInfo.empty()
+                } else if id == ID_CUE_POINT {
+                    info.cue_count += 1u64
+                } else if id == ID_CLUSTER {
+                    info.cluster_count += 1u64
+                } else if id == ID_BLOCK_GROUP {
+                    info.block_group_count += 1u64
+                }
+            },
+            .EndMaster { id } => {
+                if id == ID_TRACK_ENTRY && in_track {
+                    info.tracks.push(move cur_track)
+                    cur_track = TrackInfo.empty()
+                    in_track = false
+                }
+            },
+            .Uint { id, value } => {
+                if id == ID_EBML_VERSION {
+                    info.ebml_version = value
+                } else if id == ID_EBML_READ_VERSION {
+                    info.ebml_read_version = value
+                } else if id == ID_DOC_TYPE_VERSION {
+                    info.doc_type_version = value
+                } else if id == ID_DOC_TYPE_READ_VERSION {
+                    info.doc_type_read_version = value
+                } else if id == ID_TIMESTAMP_SCALE {
+                    info.timestamp_scale = value
+                } else if in_track {
+                    if id == ID_TRACK_NUMBER {
+                        cur_track.track_number = value
+                    } else if id == ID_TRACK_UID {
+                        cur_track.track_uid = value
+                    } else if id == ID_TRACK_TYPE {
+                        cur_track.track_type = value.to_u8()
+                    } else if id == ID_FLAG_ENABLED {
+                        cur_track.flag_enabled = value != 0u64
+                    } else if id == ID_FLAG_DEFAULT {
+                        cur_track.flag_default = value != 0u64
+                    } else if id == ID_DEFAULT_DURATION {
+                        cur_track.default_duration = value
+                    } else if id == ID_PIXEL_WIDTH {
+                        cur_track.pixel_width = value
+                    } else if id == ID_PIXEL_HEIGHT {
+                        cur_track.pixel_height = value
+                    } else if id == ID_DISPLAY_WIDTH {
+                        cur_track.display_width = value
+                    } else if id == ID_DISPLAY_HEIGHT {
+                        cur_track.display_height = value
+                    } else if id == ID_CHANNELS {
+                        cur_track.channels = value
+                    } else if id == ID_BIT_DEPTH {
+                        cur_track.bit_depth = value
+                    }
+                }
+            },
+            .Float { id, value } => {
+                if id == ID_DURATION {
+                    info.duration = .Some(value)
+                } else if in_track && id == ID_SAMPLING_FREQUENCY {
+                    cur_track.sampling_frequency = value
+                }
+            },
+            .Date { id, nanos } => {
+                if id == ID_DATE_UTC {
+                    info.date_utc = .Some(nanos)
+                }
+            },
+            .String { id, span } => {
+                if id == ID_DOC_TYPE {
+                    info.doc_type = span_to_owned_str(data, span)?
+                } else if id == ID_TITLE {
+                    info.title = span_to_owned_str(data, span)?
+                } else if id == ID_MUXING_APP {
+                    info.muxing_app = span_to_owned_str(data, span)?
+                } else if id == ID_WRITING_APP {
+                    info.writing_app = span_to_owned_str(data, span)?
+                } else if in_track {
+                    if id == ID_CODEC_ID {
+                        cur_track.codec_id = span_to_owned_str(data, span)?
+                    } else if id == ID_LANGUAGE {
+                        cur_track.language = span_to_owned_str(data, span)?
+                    } else if id == ID_NAME {
+                        cur_track.name = span_to_owned_str(data, span)?
+                    }
+                }
+            },
+            .Binary { id, span } => {
+                if id == ID_SIMPLE_BLOCK {
+                    info.simple_block_count += 1u64
+                    info.total_block_count += 1u64
+                } else if id == ID_BLOCK {
+                    info.total_block_count += 1u64
+                } else if in_track && id == ID_CODEC_PRIVATE {
+                    cur_track.codec_private_len = span.len
+                }
+            },
+            .Int { .. } => (),
+        }
+    }
+    info
+}

@@ -1,0 +1,454 @@
+/// Canonical EBML / Matroska / WebM encoder (`EbmlWriter`) backed by `std.bytes.Bytes`
+/// with an inline 32-level Master stack, supporting canonical minimal-width size
+/// backpatching (`begin_master` / `end_master`), zero-shift fixed-width backpatching
+/// (`begin_master_fixed`), streaming Unknown-Size Masters (`begin_master_unknown`),
+/// minimal-width integers, IEEE-754 4B/8B floats, dates, validated ASCII/UTF-8,
+/// binary elements, and laced/unlaced `SimpleBlock` / `Block` encoding.
+namespace ebml_mkv
+
+/// Stack frame recording an open Master element inside `EbmlWriter`.
+@derive(Copy, Eq, Show)
+priv struct WriterFrame {
+    pub id: u32
+    /// Byte offset where the size VINT placeholder begins.
+    pub size_pos: u64
+    /// Byte offset where the Master's body begins.
+    pub data_start: u64
+    /// `0` = canonical minimal-width (1-byte placeholder, shift if >1B),
+    /// `1..=8` = fixed-width in-place backpatch, `255` = Unknown-Size (no backpatch).
+    pub size_mode: u8
+}
+
+@inline(always)
+priv fn WriterFrame.empty() -> WriterFrame {
+    WriterFrame {
+        id: 0u32,
+        size_pos: 0u64,
+        data_start: 0u64,
+        size_mode: 0u8,
+    }
+}
+
+/// Canonical EBML / Matroska / WebM binary writer over `std.bytes.Bytes`.
+pub struct EbmlWriter {
+    priv buf: std.bytes.Bytes
+    priv depth: u64
+    priv stack: [WriterFrame; 32]
+}
+
+/// Construct an empty `EbmlWriter` with default initial capacity (256 bytes).
+pub fn EbmlWriter.new() -> EbmlWriter {
+    EbmlWriter.with_capacity(256u64)
+}
+
+/// Construct an empty `EbmlWriter` with preallocated byte capacity `cap`.
+pub fn EbmlWriter.with_capacity(cap: u64) -> EbmlWriter {
+    EbmlWriter {
+        buf: std.bytes.Bytes.with_capacity(cap),
+        depth: 0u64,
+        stack: [WriterFrame.empty(); 32],
+    }
+}
+
+/// Current encoded byte length.
+@inline(always)
+pub fn EbmlWriter.len(w: EbmlWriter) -> u64 {
+    w.buf.len()
+}
+
+/// Current open Master nesting depth (`0..=32`).
+@inline(always)
+pub fn EbmlWriter.depth(w: EbmlWriter) -> u64 {
+    w.depth
+}
+
+/// Borrow the currently written bytes.
+@inline(always)
+pub fn EbmlWriter.as_bytes(w: EbmlWriter) -> [u8] from { w } {
+    w.buf.view_of()
+}
+
+/// Finalize the writer and return the owned `Vec<u8>`.
+///
+/// Fails with `UnclosedMaster` if any Master container was not closed with `end_master`.
+pub fn EbmlWriter.finish(move w: EbmlWriter) -> Vec<u8> fails { EbmlError } {
+    match move w {
+        EbmlWriter { buf, depth, stack } => {
+            if depth > 0u64 {
+                fail .UnclosedMaster { id: stack[depth - 1u64].id }
+            }
+            buf.into_vec()
+        },
+    }
+}
+
+// ---------------------------------------------------------------------------
+// Master Container Framing
+// ---------------------------------------------------------------------------
+
+/// Begin a Master container whose size will be backpatched in canonical minimal VINT
+/// width (`1..=8` bytes) upon `end_master`.
+pub fn EbmlWriter.begin_master(mut w: EbmlWriter, id: u32) fails { EbmlError } {
+    if w.depth >= MAX_MASTER_DEPTH {
+        fail .MaxDepthExceeded { offset: w.buf.len(), depth: w.depth + 1u64 }
+    }
+    encode_element_id_matroska(id, mut w.buf)?
+    let size_pos: u64 = w.buf.len()
+    w.buf.push_byte(0x80u8)
+    let data_start: u64 = w.buf.len()
+    w.stack[w.depth] = WriterFrame {
+        id,
+        size_pos,
+        data_start,
+        size_mode: 0u8,
+    }
+    w.depth += 1u64
+}
+
+/// Begin a Master container reserving a fixed `size_width` (`1..=8`) bytes for zero-shift
+/// in-place size backpatching on `end_master` (standard for large `Segment`/`Cluster` muxing).
+pub fn EbmlWriter.begin_master_fixed(mut w: EbmlWriter, id: u32, size_width: u8) fails { EbmlError } {
+    if size_width < 1u8 || size_width > 8u8 {
+        fail .InvalidVintWidth { width: size_width }
+    }
+    if w.depth >= MAX_MASTER_DEPTH {
+        fail .MaxDepthExceeded { offset: w.buf.len(), depth: w.depth + 1u64 }
+    }
+    encode_element_id_matroska(id, mut w.buf)?
+    let size_pos: u64 = w.buf.len()
+    let i: u8 = 0u8
+    while i < size_width {
+        w.buf.push_byte(0u8)
+        i += 1u8
+    }
+    let data_start: u64 = w.buf.len()
+    w.stack[w.depth] = WriterFrame {
+        id,
+        size_pos,
+        data_start,
+        size_mode: size_width,
+    }
+    w.depth += 1u64
+}
+
+/// Begin an RFC 8794 §6.2 Unknown-Size streaming Master container (`0x01FFFFFFFFFFFFFF`).
+pub fn EbmlWriter.begin_master_unknown(mut w: EbmlWriter, id: u32) fails { EbmlError } {
+    if w.depth >= MAX_MASTER_DEPTH {
+        fail .MaxDepthExceeded { offset: w.buf.len(), depth: w.depth + 1u64 }
+    }
+    encode_element_id_matroska(id, mut w.buf)?
+    let size_pos: u64 = w.buf.len()
+    encode_data_size(.Unknown, mut w.buf)?
+    let data_start: u64 = w.buf.len()
+    w.stack[w.depth] = WriterFrame {
+        id,
+        size_pos,
+        data_start,
+        size_mode: 255u8,
+    }
+    w.depth += 1u64
+}
+
+/// Close the innermost open Master container, validating `id` and backpatching its exact byte size.
+pub fn EbmlWriter.end_master(mut w: EbmlWriter, id: u32) fails { EbmlError } {
+    if w.depth == 0u64 {
+        fail .MasterStackEmpty
+    }
+    let frame: WriterFrame = w.stack[w.depth - 1u64]
+    if frame.id != id {
+        fail .MismatchedMasterEnd { expected: frame.id, got: id }
+    }
+    let body_len: u64 = w.buf.len() - frame.data_start
+
+    if frame.size_mode == 255u8 {
+        // Unknown-size Master: nothing to backpatch.
+        w.depth -= 1u64
+        return ()
+    }
+
+    if frame.size_mode > 0u8 {
+        let sw: u64 = frame.size_mode.to_u64()
+        let dst: [u8] = w.buf.slice_mut(frame.size_pos, frame.size_pos + sw)
+        encode_data_size_fixed_slice(mut dst, body_len, frame.size_mode)?
+        w.depth -= 1u64
+        return ()
+    }
+
+    // Canonical minimal-width mode (1-byte placeholder initially reserved).
+    let need_w: u8 = data_size_width(body_len)?
+    if need_w == 1u8 {
+        let dst: [u8] = w.buf.slice_mut(frame.size_pos, frame.size_pos + 1u64)
+        encode_data_size_fixed_slice(mut dst, body_len, 1u8)?
+    } else {
+        let extra: u64 = need_w.to_u64() - 1u64
+        let k: u64 = 0u64
+        while k < extra {
+            w.buf.push_byte(0u8)
+            k += 1u64
+        }
+        let total_end: u64 = w.buf.len()
+        let span_buf: [u8] = w.buf.slice_mut(frame.size_pos, total_end)
+        // Shift body bytes right by `extra` from back to front.
+        let i: u64 = body_len
+        while i > 0u64 {
+            i -= 1u64
+            span_buf[1u64 + extra + i] = span_buf[1u64 + i]
+        }
+        encode_data_size_fixed_slice(mut span_buf[0u64..need_w.to_u64()], body_len, need_w)?
+    }
+    w.depth -= 1u64
+}
+
+// ---------------------------------------------------------------------------
+// Leaf Element Writers (RFC 8794 §7)
+// ---------------------------------------------------------------------------
+
+/// Write an EBML Unsigned Integer leaf using minimal big-endian byte width (`1..=8`).
+pub fn EbmlWriter.write_uint(mut w: EbmlWriter, id: u32, value: u64) fails { EbmlError } {
+    encode_element_id_matroska(id, mut w.buf)?
+    let len: u8 = uint_encoded_len(value)
+    w.buf.push_byte(0x80u8 | len)
+    push_uint_be_minimal(value, mut w.buf)
+}
+
+/// Write a 0-octet EBML Unsigned Integer leaf representing `0` (RFC 8794 §7.1).
+pub fn EbmlWriter.write_uint_empty(mut w: EbmlWriter, id: u32) fails { EbmlError } {
+    encode_element_id_matroska(id, mut w.buf)?
+    w.buf.push_byte(0x80u8)
+}
+
+/// Write an EBML Signed Integer leaf using minimal two's-complement big-endian byte width (`1..=8`).
+pub fn EbmlWriter.write_int(mut w: EbmlWriter, id: u32, value: i64) fails { EbmlError } {
+    encode_element_id_matroska(id, mut w.buf)?
+    let len: u8 = int_encoded_len(value)
+    w.buf.push_byte(0x80u8 | len)
+    push_int_be_minimal(value, mut w.buf)
+}
+
+/// Write a 4-byte IEEE-754 single-precision Float leaf (`f32` BE).
+pub fn EbmlWriter.write_float_f32(mut w: EbmlWriter, id: u32, value: f32) fails { EbmlError } {
+    encode_element_id_matroska(id, mut w.buf)?
+    w.buf.push_byte(0x84u8)
+    w.buf.push_u32_be(value.to_bits())
+}
+
+/// Write an 8-byte IEEE-754 double-precision Float leaf (`f64` BE).
+pub fn EbmlWriter.write_float_f64(mut w: EbmlWriter, id: u32, value: f64) fails { EbmlError } {
+    encode_element_id_matroska(id, mut w.buf)?
+    w.buf.push_byte(0x88u8)
+    w.buf.push_u64_be(value.to_bits())
+}
+
+/// Write a 0-octet EBML Float leaf representing `0.0` (RFC 8794 §7.4).
+pub fn EbmlWriter.write_float_zero(mut w: EbmlWriter, id: u32) fails { EbmlError } {
+    encode_element_id_matroska(id, mut w.buf)?
+    w.buf.push_byte(0x80u8)
+}
+
+/// Write an 8-byte EBML Date leaf (signed BE nanoseconds since `2001-01-01T00:00:00Z`).
+pub fn EbmlWriter.write_date(mut w: EbmlWriter, id: u32, nanos: i64) fails { EbmlError } {
+    encode_element_id_matroska(id, mut w.buf)?
+    w.buf.push_byte(0x88u8)
+    w.buf.push_u64_be(nanos.to_u64())
+}
+
+/// Write a validated printable ASCII string leaf (RFC 8794 §7.5).
+pub fn EbmlWriter.write_ascii(mut w: EbmlWriter, id: u32, s: [u8]) fails { EbmlError } {
+    let i: u64 = 0u64
+    let n: u64 = s.len()
+    while i < n {
+        let b: u8 = s[i]
+        if b < 0x20u8 || b > 0x7Eu8 {
+            fail .InvalidAscii { offset: i, byte: b }
+        }
+        i += 1u64
+    }
+    encode_element_id_matroska(id, mut w.buf)?
+    encode_data_size(.Known(n), mut w.buf)?
+    w.buf.push_bytes(s)
+}
+
+/// Write a validated UTF-8 string leaf (RFC 8794 §7.6).
+pub fn EbmlWriter.write_utf8(mut w: EbmlWriter, id: u32, s: [u8]) fails { EbmlError } {
+    std.bytes.validate_utf8(s) catch {
+        std.Malformed { .. } => fail .InvalidUtf8 { offset: 0u64 },
+    }
+    encode_element_id_matroska(id, mut w.buf)?
+    encode_data_size(.Known(s.len()), mut w.buf)?
+    w.buf.push_bytes(s)
+}
+
+/// Write an arbitrary Binary leaf element (RFC 8794 §7.7).
+pub fn EbmlWriter.write_binary(mut w: EbmlWriter, id: u32, data: [u8]) fails { EbmlError } {
+    encode_element_id_matroska(id, mut w.buf)?
+    encode_data_size(.Known(data.len()), mut w.buf)?
+    w.buf.push_bytes(data)
+}
+
+/// Write a `Void` (`0xEC`) padding element filled with `byte_count` zero bytes.
+pub fn EbmlWriter.write_void(mut w: EbmlWriter, byte_count: u64) fails { EbmlError } {
+    encode_element_id(ID_VOID, mut w.buf)?
+    encode_data_size(.Known(byte_count), mut w.buf)?
+    let i: u64 = 0u64
+    while i < byte_count {
+        w.buf.push_byte(0u8)
+        i += 1u64
+    }
+}
+
+/// Write a standard RFC 8794 `EBML` header element with `doc_type`, `doc_type_version`,
+/// and `doc_type_read_version`.
+pub fn EbmlWriter.write_ebml_header(
+    mut w: EbmlWriter,
+    doc_type: [u8],
+    doc_type_version: u64,
+    doc_type_read_version: u64,
+) fails { EbmlError } {
+    w.begin_master(ID_EBML)?
+    w.write_uint(ID_EBML_VERSION, 1u64)?
+    w.write_uint(ID_EBML_READ_VERSION, 1u64)?
+    w.write_uint(ID_EBML_MAX_ID_LENGTH, 4u64)?
+    w.write_uint(ID_EBML_MAX_SIZE_LENGTH, 8u64)?
+    w.write_ascii(ID_DOC_TYPE, doc_type)?
+    w.write_uint(ID_DOC_TYPE_VERSION, doc_type_version)?
+    w.write_uint(ID_DOC_TYPE_READ_VERSION, doc_type_read_version)?
+    w.end_master(ID_EBML)?
+}
+
+// ---------------------------------------------------------------------------
+// Matroska SimpleBlock / Block Encoders (RFC 9559 §10.2 & §10.3)
+// ---------------------------------------------------------------------------
+
+/// Encode an unlaced `SimpleBlock` (`0xA3`) or `Block` (`0xA1`) payload into a new `Vec<u8>`.
+pub fn encode_block_payload(
+    track_number: u64,
+    timecode_offset: i16,
+    flags: u8,
+    frame_data: [u8],
+) -> Vec<u8> fails { EbmlError } {
+    if track_number == 0u64 {
+        fail .InvalidSimpleBlock { offset: 0u64 }
+    }
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8u64 + frame_data.len())
+    encode_vint(track_number, mut out)?
+    out.push_u16_be(timecode_offset.to_u16())
+    out.push_byte(flags & 0xF9u8)
+    out.push_bytes(frame_data)
+    out.into_vec()
+}
+
+/// Encode a laced `SimpleBlock` / `Block` payload supporting `None`, `Xiph`, `FixedSize`,
+/// and `Ebml` lacing modes per RFC 9559 §10.3.
+pub fn encode_laced_block_payload(
+    track_number: u64,
+    timecode_offset: i16,
+    base_flags: u8,
+    lacing: LacingMode,
+    frames: Vec<Vec<u8>>,
+) -> Vec<u8> fails { EbmlError } {
+    if track_number == 0u64 {
+        fail .InvalidSimpleBlock { offset: 0u64 }
+    }
+    let count: u64 = frames.len()
+    if count == 0u64 || count > 256u64 {
+        fail .InvalidLacing { offset: 0u64 }
+    }
+    if lacing == .None && count != 1u64 {
+        fail .InvalidLacing { offset: 0u64 }
+    }
+    let lacing_bits: u8 = match lacing {
+        .None => 0u8,
+        .Xiph => 0x02u8,
+        .FixedSize => 0x04u8,
+        .Ebml => 0x06u8,
+    }
+    let flags: u8 = (base_flags & 0xF9u8) | lacing_bits
+    let out: std.bytes.Bytes = std.bytes.Bytes.with_capacity(64u64)
+    encode_vint(track_number, mut out)?
+    out.push_u16_be(timecode_offset.to_u16())
+    out.push_byte(flags)
+
+    match lacing {
+        .None => {
+            out.push_bytes(frames[0u64].view_of())
+        },
+        .FixedSize => {
+            let expected_len: u64 = frames[0u64].len()
+            let i: u64 = 1u64
+            while i < count {
+                if frames[i].len() != expected_len {
+                    fail .InvalidLacing { offset: i }
+                }
+                i += 1u64
+            }
+            out.push_byte((count - 1u64).to_u8())
+            let j: u64 = 0u64
+            while j < count {
+                out.push_bytes(frames[j].view_of())
+                j += 1u64
+            }
+        },
+        .Xiph => {
+            out.push_byte((count - 1u64).to_u8())
+            let i: u64 = 0u64
+            while i + 1u64 < count {
+                let rem: u64 = frames[i].len()
+                while rem >= 255u64 {
+                    out.push_byte(0xFFu8)
+                    rem -= 255u64
+                }
+                out.push_byte(rem.to_u8())
+                i += 1u64
+            }
+            let j: u64 = 0u64
+            while j < count {
+                out.push_bytes(frames[j].view_of())
+                j += 1u64
+            }
+        },
+        .Ebml => {
+            out.push_byte((count - 1u64).to_u8())
+            if count >= 2u64 {
+                let prev: i64 = frames[0u64].len().to_i64()
+                encode_vint(frames[0u64].len(), mut out)?
+                let i: u64 = 1u64
+                while i + 1u64 < count {
+                    let cur: i64 = frames[i].len().to_i64()
+                    encode_lacing_svint(cur - prev, mut out)?
+                    prev = cur
+                    i += 1u64
+                }
+            }
+            let j: u64 = 0u64
+            while j < count {
+                out.push_bytes(frames[j].view_of())
+                j += 1u64
+            }
+        },
+    }
+    out.into_vec()
+}
+
+/// Write an unlaced `SimpleBlock` (`0xA3`) element directly into `w`.
+pub fn EbmlWriter.write_simple_block(
+    mut w: EbmlWriter,
+    track_number: u64,
+    timecode_offset: i16,
+    flags: u8,
+    frame_data: [u8],
+) fails { EbmlError } {
+    let payload: Vec<u8> = encode_block_payload(track_number, timecode_offset, flags, frame_data)?
+    w.write_binary(ID_SIMPLE_BLOCK, payload.view_of())?
+}
+
+/// Write an unlaced `Block` (`0xA1`) element directly into `w`.
+pub fn EbmlWriter.write_block(
+    mut w: EbmlWriter,
+    track_number: u64,
+    timecode_offset: i16,
+    flags: u8,
+    frame_data: [u8],
+) fails { EbmlError } {
+    let payload: Vec<u8> = encode_block_payload(track_number, timecode_offset, flags, frame_data)?
+    w.write_binary(ID_BLOCK, payload.view_of())?
+}

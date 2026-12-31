@@ -1,0 +1,726 @@
+/// RFC 8794 Variable-Size Integer (VINT) codec and zero-allocation EBML element
+/// payload decoders/encoders (Element IDs, Element Data Sizes, unsigned/signed
+/// VINTs, Matroska EBML lacing deltas, Uint, Int, IEEE-754 Float, Date, ASCII,
+/// and UTF-8).
+namespace ebml_mkv
+
+/// 256-entry lookup table mapping a leading VINT octet to its byte width (`1..=8`),
+/// or `0` for `0x00` (invalid per RFC 8794 §4).
+pub const VINT_WIDTH_LUT: [u8; 256] = [
+    0u8, 8u8, 7u8, 7u8, 6u8, 6u8, 6u8, 6u8, 5u8, 5u8, 5u8, 5u8, 5u8, 5u8, 5u8, 5u8,
+    4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8, 4u8,
+    3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 3u8,
+    3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 3u8, 3u8,
+    2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8,
+    2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8,
+    2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8,
+    2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8, 2u8,
+    1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8,
+    1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8,
+    1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8,
+    1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8,
+    1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8,
+    1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8,
+    1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8,
+    1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8, 1u8,
+]
+
+/// Bitmask clearing `VINT_WIDTH` and `VINT_MARKER` from the leading octet of a width-`w` VINT.
+priv const VINT_DATA_MASK: [u8; 9] = [
+    0x00u8, 0x7Fu8, 0x3Fu8, 0x1Fu8, 0x0Fu8, 0x07u8, 0x03u8, 0x01u8, 0x00u8,
+]
+
+/// Marker bit (`VINT_MARKER`) for the leading octet of a width-`w` VINT.
+priv const VINT_MARKER_BIT: [u8; 9] = [
+    0x00u8, 0x80u8, 0x40u8, 0x20u8, 0x10u8, 0x08u8, 0x04u8, 0x02u8, 0x01u8,
+]
+
+/// All-ones `VINT_DATA` sentinel (`(1 << (7 * w)) - 1`) denoting Unknown Data Size.
+priv const VINT_UNKNOWN_DATA: [u64; 9] = [
+    0u64,
+    0x0000_0000_0000_007Fu64,
+    0x0000_0000_0000_3FFFu64,
+    0x0000_0000_001F_FFFFu64,
+    0x0000_0000_0FFF_FFFFu64,
+    0x0000_0007_FFFF_FFFFu64,
+    0x0000_03FF_FFFF_FFFFu64,
+    0x0001_FFFF_FFFF_FFFFu64,
+    0x00FF_FFFF_FFFF_FFFFu64,
+]
+
+/// Range-shift bias (`(1 << (7 * w - 1)) - 1`) for Matroska EBML lacing signed VINTs
+/// (RFC 9559 §10.3.3).
+priv const LACING_SVINT_BIAS: [i64; 9] = [
+    0i64,
+    63i64,
+    8_191i64,
+    1_048_575i64,
+    134_217_727i64,
+    17_179_869_183i64,
+    2_199_023_255_551i64,
+    281_474_976_710_655i64,
+    36_028_797_018_963_967i64,
+]
+
+/// Maximum representable known Element Data Size (`2^56 - 2`, RFC 8794 §6.1).
+pub const MAX_KNOWN_DATA_SIZE: u64 = 0x00FF_FFFF_FFFF_FFFEu64
+
+/// Maximum raw unsigned VINT value (`2^56 - 1`).
+pub const MAX_VINT_VALUE: u64 = 0x00FF_FFFF_FFFF_FFFFu64
+
+/// Decoded EBML Element ID (preserving `VINT_MARKER`) and its encoded byte width (`1..=4`).
+@derive(Copy, Eq, Show)
+pub struct ElementIdDecoded {
+    pub id: u32
+    pub width: u8
+}
+
+/// EBML Element Data Size: either a finite byte length or the RFC 8794 §6.2 Unknown Size.
+@derive(Copy, Eq, Show)
+pub enum ElementSize {
+    Known(u64)
+    Unknown
+}
+
+/// True iff `s` is `ElementSize.Known`.
+@inline(always)
+pub fn ElementSize.is_known(s: ElementSize) -> bool {
+    match s {
+        .Known(_) => true,
+        .Unknown => false,
+    }
+}
+
+/// True iff `s` is `ElementSize.Unknown`.
+@inline(always)
+pub fn ElementSize.is_unknown(s: ElementSize) -> bool {
+    match s {
+        .Unknown => true,
+        .Known(_) => false,
+    }
+}
+
+/// Return `.Some(n)` if `s` is `ElementSize.Known(n)`, otherwise `.None`.
+@inline(always)
+pub fn ElementSize.known(s: ElementSize) -> Option<u64> {
+    match s {
+        .Known(n) => .Some(n),
+        .Unknown => .None,
+    }
+}
+
+/// Decoded Element Data Size and its encoded VINT byte width (`1..=8`).
+@derive(Copy, Eq, Show)
+pub struct ElementSizeDecoded {
+    pub size: ElementSize
+    pub width: u8
+}
+
+/// Decoded raw unsigned VINT value (`VINT_DATA`) and its byte width (`1..=8`).
+@derive(Copy, Eq, Show)
+pub struct VintDecoded {
+    pub value: u64
+    pub width: u8
+}
+
+/// Decoded signed VINT value and its byte width (`1..=8`).
+@derive(Copy, Eq, Show)
+pub struct SignedVintDecoded {
+    pub value: i64
+    pub width: u8
+}
+
+// ---------------------------------------------------------------------------
+// Element ID Codec (RFC 8794 §5, 1..=4 octets)
+// ---------------------------------------------------------------------------
+
+/// Return the encoded byte width (`1..=4`) of a valid RFC 8794 §5 Element ID,
+/// rejecting reserved all-zero / all-one `VINT_DATA` values and non-shortest encodings.
+@inline(always)
+pub fn element_id_width(id: u32) -> u8 fails { EbmlError } {
+    if id >= 0x81u32 && id <= 0xFEu32 {
+        1u8
+    } else if id >= 0x407Fu32 && id <= 0x7FFEu32 {
+        2u8
+    } else if id >= 0x20_3FFFu32 && id <= 0x3F_FFFEu32 {
+        3u8
+    } else if id >= 0x101F_FFFFu32 && id <= 0x1FFF_FFFEu32 {
+        4u8
+    } else {
+        fail .InvalidElementId { offset: 0u64, raw: id }
+    }
+}
+
+/// Return `true` iff `id` is a valid canonical 1..=4 byte RFC 8794 §5 Element ID.
+@inline(always)
+pub fn is_valid_element_id(id: u32) -> bool {
+    (id >= 0x81u32 && id <= 0xFEu32)
+        || (id >= 0x407Fu32 && id <= 0x7FFEu32)
+        || (id >= 0x20_3FFFu32 && id <= 0x3F_FFFEu32)
+        || (id >= 0x101F_FFFFu32 && id <= 0x1FFF_FFFEu32)
+}
+
+/// Decode an RFC 8794 §5 Element ID (`1..=4` octets, preserving `VINT_MARKER`) at `pos`.
+///
+/// Validates:
+/// - Leading octet is non-zero and specifies a width in `1..=4`.
+/// - Buffer contains at least `width` bytes starting at `pos`.
+/// - `VINT_DATA` is neither all-zeros nor all-ones, and uses shortest-form encoding.
+@inline(always)
+pub fn decode_element_id(buf: [u8], pos: u64) -> ElementIdDecoded fails { EbmlError } {
+    let n: u64 = buf.len()
+    if pos >= n {
+        fail .UnexpectedEof { offset: pos, needed: 1u64 }
+    }
+    let b0: u8 = buf[pos]
+    let w: u8 = VINT_WIDTH_LUT[b0.to_u64()]
+    if w == 0u8 {
+        fail .InvalidVintZero { offset: pos }
+    }
+    if w > 4u8 {
+        fail .InvalidElementId { offset: pos, raw: b0.to_u32() }
+    }
+    let wu: u64 = w.to_u64()
+    if wu > n - pos {
+        fail .UnexpectedEof { offset: pos, needed: wu }
+    }
+    let id: u32 = match w {
+        1u8 => {
+            let v: u32 = b0.to_u32()
+            if v == 0x80u32 || v == 0xFFu32 {
+                fail .InvalidElementId { offset: pos, raw: v }
+            }
+            v
+        },
+        2u8 => {
+            let v: u32 = (b0.to_u32() << 8u32) | buf[pos + 1u64].to_u32()
+            if v < 0x407Fu32 || v > 0x7FFEu32 {
+                fail .InvalidElementId { offset: pos, raw: v }
+            }
+            v
+        },
+        3u8 => {
+            let v: u32 = (b0.to_u32() << 16u32)
+                | (buf[pos + 1u64].to_u32() << 8u32)
+                | buf[pos + 2u64].to_u32()
+            if v < 0x20_3FFFu32 || v > 0x3F_FFFEu32 {
+                fail .InvalidElementId { offset: pos, raw: v }
+            }
+            v
+        },
+        _ => {
+            let v: u32 = (b0.to_u32() << 24u32)
+                | (buf[pos + 1u64].to_u32() << 16u32)
+                | (buf[pos + 2u64].to_u32() << 8u32)
+                | buf[pos + 3u64].to_u32()
+            if v < 0x101F_FFFFu32 || v > 0x1FFF_FFFEu32 {
+                fail .InvalidElementId { offset: pos, raw: v }
+            }
+            v
+        },
+    }
+    ElementIdDecoded { id, width: w }
+}
+
+/// Encode a validated RFC 8794 §5 Element ID (`1..=4` octets) into `out`.
+pub fn encode_element_id(id: u32, mut out: std.bytes.Bytes) fails { EbmlError } {
+    let w: u8 = element_id_width(id)?
+    match w {
+        1u8 => out.push_byte(id.to_u8()),
+        2u8 => out.push_u16_be(id.to_u16()),
+        3u8 => {
+            out.push_byte((id >> 16u32).to_u8())
+            out.push_byte(((id >> 8u32) & 0xFFu32).to_u8())
+            out.push_byte((id & 0xFFu32).to_u8())
+        },
+        _ => out.push_u32_be(id),
+    }
+}
+
+/// Decode an Element ID allowing the RFC 9559 update for Matroska's historical
+/// `ChapterDisplay` (`0x80`) while still enforcing RFC 8794 §5 on all other IDs.
+@inline(always)
+pub fn decode_element_id_matroska(buf: [u8], pos: u64) -> ElementIdDecoded fails { EbmlError } {
+    if pos < buf.len() && buf[pos] == 0x80u8 {
+        return ElementIdDecoded { id: 0x80u32, width: 1u8 }
+    }
+    decode_element_id(buf, pos)?
+}
+
+/// Encode an Element ID allowing Matroska's RFC 9559 `ChapterDisplay` (`0x80`).
+pub fn encode_element_id_matroska(id: u32, mut out: std.bytes.Bytes) fails { EbmlError } {
+    if id == 0x80u32 {
+        out.push_byte(0x80u8)
+        return ()
+    }
+    encode_element_id(id, mut out)?
+}
+
+// ---------------------------------------------------------------------------
+// Raw VINT & Element Data Size Codec (RFC 8794 §4 & §6, 1..=8 octets)
+// ---------------------------------------------------------------------------
+
+/// Decode an unsigned VINT (`1..=8` octets, stripping `VINT_MARKER`) at `pos`.
+@inline(always)
+pub fn decode_vint(buf: [u8], pos: u64) -> VintDecoded fails { EbmlError } {
+    let n: u64 = buf.len()
+    if pos >= n {
+        fail .UnexpectedEof { offset: pos, needed: 1u64 }
+    }
+    let b0: u8 = buf[pos]
+    let w: u8 = VINT_WIDTH_LUT[b0.to_u64()]
+    if w == 0u8 {
+        fail .InvalidVintZero { offset: pos }
+    }
+    let wu: u64 = w.to_u64()
+    if wu > n - pos {
+        fail .UnexpectedEof { offset: pos, needed: wu }
+    }
+    let first: u64 = (b0 & VINT_DATA_MASK[wu]).to_u64()
+    let val: u64 = match w {
+        1u8 => first,
+        2u8 => (first << 8u64) | buf[pos + 1u64].to_u64(),
+        3u8 => (first << 16u64)
+            | (buf[pos + 1u64].to_u64() << 8u64)
+            | buf[pos + 2u64].to_u64(),
+        4u8 => (first << 24u64)
+            | (buf[pos + 1u64].to_u64() << 16u64)
+            | (buf[pos + 2u64].to_u64() << 8u64)
+            | buf[pos + 3u64].to_u64(),
+        5u8 => (first << 32u64)
+            | (buf[pos + 1u64].to_u64() << 24u64)
+            | (buf[pos + 2u64].to_u64() << 16u64)
+            | (buf[pos + 3u64].to_u64() << 8u64)
+            | buf[pos + 4u64].to_u64(),
+        6u8 => (first << 40u64)
+            | (buf[pos + 1u64].to_u64() << 32u64)
+            | (buf[pos + 2u64].to_u64() << 24u64)
+            | (buf[pos + 3u64].to_u64() << 16u64)
+            | (buf[pos + 4u64].to_u64() << 8u64)
+            | buf[pos + 5u64].to_u64(),
+        7u8 => (first << 48u64)
+            | (buf[pos + 1u64].to_u64() << 40u64)
+            | (buf[pos + 2u64].to_u64() << 32u64)
+            | (buf[pos + 3u64].to_u64() << 24u64)
+            | (buf[pos + 4u64].to_u64() << 16u64)
+            | (buf[pos + 5u64].to_u64() << 8u64)
+            | buf[pos + 6u64].to_u64(),
+        _ => (buf[pos + 1u64].to_u64() << 48u64)
+            | (buf[pos + 2u64].to_u64() << 40u64)
+            | (buf[pos + 3u64].to_u64() << 32u64)
+            | (buf[pos + 4u64].to_u64() << 24u64)
+            | (buf[pos + 5u64].to_u64() << 16u64)
+            | (buf[pos + 6u64].to_u64() << 8u64)
+            | buf[pos + 7u64].to_u64(),
+    }
+    VintDecoded { value: val, width: w }
+}
+
+/// Decode an RFC 8794 §6 Element Data Size (`1..=8` octets), recognizing all-ones
+/// `VINT_DATA` values (`0x7F`, `0x3FFF`, ..., `0x00FFFFFFFFFFFFFF`) as `ElementSize.Unknown`.
+@inline(always)
+pub fn decode_data_size(buf: [u8], pos: u64) -> ElementSizeDecoded fails { EbmlError } {
+    let v: VintDecoded = decode_vint(buf, pos)?
+    if v.value == VINT_UNKNOWN_DATA[v.width.to_u64()] {
+        ElementSizeDecoded { size: .Unknown, width: v.width }
+    } else {
+        ElementSizeDecoded { size: .Known(v.value), width: v.width }
+    }
+}
+
+/// Minimal byte width (`1..=8`) required to encode a known Element Data Size `val`
+/// without colliding with the all-ones `Unknown` sentinel (`2^(7*w) - 1`).
+@inline(always)
+pub fn data_size_width(val: u64) -> u8 fails { EbmlError } {
+    if val < 0x7Fu64 {
+        1u8
+    } else if val < 0x3FFFu64 {
+        2u8
+    } else if val < 0x1F_FFFFu64 {
+        3u8
+    } else if val < 0x0FFF_FFFFu64 {
+        4u8
+    } else if val < 0x07_FFFF_FFFFu64 {
+        5u8
+    } else if val < 0x03FF_FFFF_FFFFu64 {
+        6u8
+    } else if val < 0x0001_FFFF_FFFF_FFFFu64 {
+        7u8
+    } else if val < 0x00FF_FFFF_FFFF_FFFFu64 {
+        8u8
+    } else {
+        fail .VintOverflow { value: val, max_width: 8u8 }
+    }
+}
+
+/// Write a `width`-byte VINT (`1..=8`) encoding raw `VINT_DATA` value `val` into `dst[0..width]`.
+pub fn encode_vint_fixed_slice(mut dst: [u8], val: u64, width: u8) fails { EbmlError } {
+    if width < 1u8 || width > 8u8 {
+        fail .InvalidVintWidth { width }
+    }
+    let wu: u64 = width.to_u64()
+    if dst.len() < wu {
+        fail .UnexpectedEof { offset: 0u64, needed: wu }
+    }
+    if val > VINT_UNKNOWN_DATA[wu] {
+        fail .VintOverflow { value: val, max_width: width }
+    }
+    let i: u64 = wu
+    let rem: u64 = val
+    while i > 0u64 {
+        i -= 1u64
+        dst[i] = (rem & 0xFFu64).to_u8()
+        rem = rem >> 8u64
+    }
+    dst[0u64] = dst[0u64] | VINT_MARKER_BIT[wu]
+}
+
+/// Encode a raw unsigned VINT (`val` up to `2^(7*width) - 1`) with explicit byte width `1..=8`.
+pub fn encode_vint_fixed(val: u64, width: u8, mut out: std.bytes.Bytes) fails { EbmlError } {
+    if width < 1u8 || width > 8u8 {
+        fail .InvalidVintWidth { width }
+    }
+    let wu: u64 = width.to_u64()
+    if val > VINT_UNKNOWN_DATA[wu] {
+        fail .VintOverflow { value: val, max_width: width }
+    }
+    let tmp: [u8; 8] = [0u8; 8]
+    encode_vint_fixed_slice(mut tmp[0u64..wu], val, width)?
+    out.push_bytes(tmp[0u64..wu])
+}
+
+/// Encode a known Element Data Size with explicit byte width `1..=8` (rejects collision with `Unknown`).
+pub fn encode_data_size_fixed(val: u64, width: u8, mut out: std.bytes.Bytes) fails { EbmlError } {
+    if width < 1u8 || width > 8u8 {
+        fail .InvalidVintWidth { width }
+    }
+    let wu: u64 = width.to_u64()
+    if val >= VINT_UNKNOWN_DATA[wu] {
+        fail .VintOverflow { value: val, max_width: width }
+    }
+    encode_vint_fixed(val, width, mut out)?
+}
+
+/// Encode a known Element Data Size into `dst[0..width]` (rejects collision with `Unknown`).
+pub fn encode_data_size_fixed_slice(mut dst: [u8], val: u64, width: u8) fails { EbmlError } {
+    if width < 1u8 || width > 8u8 {
+        fail .InvalidVintWidth { width }
+    }
+    let wu: u64 = width.to_u64()
+    if val >= VINT_UNKNOWN_DATA[wu] {
+        fail .VintOverflow { value: val, max_width: width }
+    }
+    encode_vint_fixed_slice(mut dst, val, width)?
+}
+
+/// Encode an `ElementSize` using canonical minimal width (`1..=8` bytes for `Known`,
+/// or `0x01FFFFFFFFFFFFFF` 8-byte sentinel for `Unknown`).
+pub fn encode_data_size(size: ElementSize, mut out: std.bytes.Bytes) fails { EbmlError } {
+    match size {
+        .Known(val) => {
+            let w: u8 = data_size_width(val)?
+            encode_vint_fixed(val, w, mut out)?
+        },
+        .Unknown => {
+            out.push_u64_be(0x01FF_FFFF_FFFF_FFFFu64)
+        },
+    }
+}
+
+/// Encode a raw unsigned VINT (e.g., track number or EBML lacing initial size) in minimal
+/// non-all-ones width (`1..=8` bytes).
+pub fn encode_vint(val: u64, mut out: std.bytes.Bytes) fails { EbmlError } {
+    let w: u8 = data_size_width(val)?
+    encode_vint_fixed(val, w, mut out)?
+}
+
+// ---------------------------------------------------------------------------
+// Signed VINTs: Matroska EBML Lacing (RFC 9559 §10.3.3) & Two's Complement
+// ---------------------------------------------------------------------------
+
+/// Decode a range-shifted (biased) signed VINT used for Matroska EBML lacing frame
+/// size deltas (RFC 9559 §10.3.3): `signed = unsigned - (2^(7*w - 1) - 1)`.
+@inline(always)
+pub fn decode_lacing_svint(buf: [u8], pos: u64) -> SignedVintDecoded fails { EbmlError } {
+    let v: VintDecoded = decode_vint(buf, pos)?
+    let bias: i64 = LACING_SVINT_BIAS[v.width.to_u64()]
+    SignedVintDecoded {
+        value: v.value.to_i64() - bias,
+        width: v.width,
+    }
+}
+
+/// Encode a range-shifted signed VINT for Matroska EBML lacing (RFC 9559 §10.3.3)
+/// in minimal byte width (`1..=8`).
+pub fn encode_lacing_svint(val: i64, mut out: std.bytes.Bytes) fails { EbmlError } {
+    let w: u8 = 1u8
+    while w <= 8u8 {
+        let bias: i64 = LACING_SVINT_BIAS[w.to_u64()]
+        if val >= -bias && val <= bias {
+            let biased: u64 = (val + bias).to_u64()
+            encode_vint_fixed(biased, w, mut out)?
+            return ()
+        }
+        w += 1u8
+    }
+    fail .SignedVintOverflow { value: val, max_width: 8u8 }
+}
+
+/// Decode a two's-complement signed VINT (`1..=8` octets, matching `ebml-iterable::tools::read_signed_vint`).
+pub fn decode_signed_vint(buf: [u8], pos: u64) -> SignedVintDecoded fails { EbmlError } {
+    let v: VintDecoded = decode_vint(buf, pos)?
+    let bits: u64 = v.width.to_u64() * 7u64
+    let sign_bit: u64 = 1u64 << (bits - 1u64)
+    let signed: i64 = if (v.value & sign_bit) != 0u64 {
+        let mask: u64 = (~0u64) << bits
+        (v.value | mask).to_i64()
+    } else {
+        v.value.to_i64()
+    }
+    SignedVintDecoded { value: signed, width: v.width }
+}
+
+/// Encode a two's-complement signed VINT in minimal byte width (`1..=8`).
+pub fn encode_signed_vint(val: i64, mut out: std.bytes.Bytes) fails { EbmlError } {
+    let w: u8 = 1u8
+    while w <= 8u8 {
+        let bits: u64 = w.to_u64() * 7u64
+        let half: i64 = (1u64 << (bits - 1u64)).to_i64()
+        if val >= -half && val < half {
+            let mask: u64 = VINT_UNKNOWN_DATA[w.to_u64()]
+            let raw: u64 = val.to_u64() & mask
+            encode_vint_fixed(raw, w, mut out)?
+            return ()
+        }
+        w += 1u8
+    }
+    fail .SignedVintOverflow { value: val, max_width: 8u8 }
+}
+
+// ---------------------------------------------------------------------------
+// Zero-Allocation EBML Element Payload Decoders (RFC 8794 §7)
+// ---------------------------------------------------------------------------
+
+/// Decode an EBML Unsigned Integer payload (`0..=8` octets big-endian; empty = `0`).
+@inline(always)
+pub fn decode_uint(slice: [u8], offset: u64) -> u64 fails { EbmlError } {
+    let n: u64 = slice.len()
+    match n {
+        0u64 => 0u64,
+        1u64 => slice[0u64].to_u64(),
+        2u64 => std.bytes.load_u16_be(slice, 0u64).to_u64(),
+        3u64 => (slice[0u64].to_u64() << 16u64)
+            | (slice[1u64].to_u64() << 8u64)
+            | slice[2u64].to_u64(),
+        4u64 => std.bytes.load_u32_be(slice, 0u64).to_u64(),
+        5u64 => (slice[0u64].to_u64() << 32u64)
+            | std.bytes.load_u32_be(slice, 1u64).to_u64(),
+        6u64 => (std.bytes.load_u16_be(slice, 0u64).to_u64() << 32u64)
+            | std.bytes.load_u32_be(slice, 2u64).to_u64(),
+        7u64 => (slice[0u64].to_u64() << 48u64)
+            | (std.bytes.load_u16_be(slice, 1u64).to_u64() << 32u64)
+            | std.bytes.load_u32_be(slice, 3u64).to_u64(),
+        8u64 => std.bytes.load_u64_be(slice, 0u64),
+        _ => fail .InvalidIntLength { offset, len: n },
+    }
+}
+
+/// Decode an EBML Signed Integer payload (`0..=8` octets two's-complement BE; empty = `0`).
+@inline(always)
+pub fn decode_int(slice: [u8], offset: u64) -> i64 fails { EbmlError } {
+    let n: u64 = slice.len()
+    if n == 0u64 {
+        return 0i64
+    }
+    if n > 8u64 {
+        fail .InvalidIntLength { offset, len: n }
+    }
+    let raw: u64 = decode_uint(slice, offset)?
+    if n < 8u64 && (slice[0u64] & 0x80u8) != 0u8 {
+        let sign_ext: u64 = (~0u64) << (n * 8u64)
+        (raw | sign_ext).to_i64()
+    } else {
+        raw.to_i64()
+    }
+}
+
+/// Decode an EBML IEEE-754 Float payload (`0` octets = `0.0`, `4` octets = `f32` BE,
+/// `8` octets = `f64` BE; any other length fails with `InvalidFloatLength`).
+@inline(always)
+pub fn decode_float(slice: [u8], offset: u64) -> f64 fails { EbmlError } {
+    let n: u64 = slice.len()
+    if n == 0u64 {
+        0.0f64
+    } else if n == 4u64 {
+        std.f32.from_bits(std.bytes.load_u32_be(slice, 0u64)).to_f64()
+    } else if n == 8u64 {
+        std.f64.from_bits(std.bytes.load_u64_be(slice, 0u64))
+    } else {
+        fail .InvalidFloatLength { offset, len: n }
+    }
+}
+
+/// Decode an EBML IEEE-754 Float payload directly to canonical `f64` raw IEEE-754 bits.
+@inline(always)
+pub fn decode_float_bits(slice: [u8], offset: u64) -> u64 fails { EbmlError } {
+    let n: u64 = slice.len()
+    if n == 0u64 {
+        0u64
+    } else if n == 4u64 {
+        std.f32.from_bits(std.bytes.load_u32_be(slice, 0u64)).to_f64().to_bits()
+    } else if n == 8u64 {
+        std.bytes.load_u64_be(slice, 0u64)
+    } else {
+        fail .InvalidFloatLength { offset, len: n }
+    }
+}
+
+/// Decode an EBML Date payload (`0` octets = `0`, `8` octets = signed BE nanoseconds since
+/// `2001-01-01T00:00:00.000000000Z`; RFC 8794 §7.3).
+@inline(always)
+pub fn decode_date(slice: [u8], offset: u64) -> i64 fails { EbmlError } {
+    let n: u64 = slice.len()
+    if n == 0u64 {
+        0i64
+    } else if n == 8u64 {
+        std.bytes.load_u64_be(slice, 0u64).to_i64()
+    } else {
+        fail .InvalidDateLength { offset, len: n }
+    }
+}
+
+/// Compute effective length of an EBML string up to the first `0x00` terminator
+/// (RFC 8794 §7.5 / §7.6: trailing NUL padding and anything after the first `0x00`
+/// are ignored).
+@inline(always)
+priv fn trimmed_string_len(slice: [u8]) -> u64 {
+    let n: u64 = slice.len()
+    let i: u64 = 0u64
+    while i < n {
+        if slice[i] == 0u8 {
+            return i
+        }
+        i += 1u64
+    }
+    n
+}
+
+/// Decode and validate an EBML ASCII String payload (RFC 8794 §7.5): strips trailing
+/// `0x00` padding (stopping at the first NUL) and verifies every remaining byte is
+/// printable ASCII (`0x20..=0x7E`). Zero allocations.
+@inline(always)
+pub fn decode_ascii(slice: [u8], offset: u64) -> [u8] from { slice } fails { EbmlError } {
+    let eff: u64 = trimmed_string_len(slice)
+    let i: u64 = 0u64
+    while i < eff {
+        let b: u8 = slice[i]
+        if b < 0x20u8 || b > 0x7Eu8 {
+            fail .InvalidAscii { offset: offset + i, byte: b }
+        }
+        i += 1u64
+    }
+    slice[0u64..eff]
+}
+
+/// Zero-allocation `ByteSpan` variant of `decode_ascii` over `buf[start..start + len]`.
+@inline(always)
+pub fn decode_ascii_span(buf: [u8], start: u64, len: u64) -> ByteSpan fails { EbmlError } {
+    let sub: [u8] = decode_ascii(buf[start..start + len], start)?
+    ByteSpan.new(start, sub.len())
+}
+
+/// Decode and validate an EBML UTF-8 String payload (RFC 8794 §7.6): strips trailing
+/// `0x00` padding (stopping at the first NUL) and validates UTF-8. Zero allocations.
+@inline(always)
+pub fn decode_utf8(slice: [u8], offset: u64) -> [u8] from { slice } fails { EbmlError } {
+    let eff: u64 = trimmed_string_len(slice)
+    let trimmed: [u8] = slice[0u64..eff]
+    std.bytes.validate_utf8(trimmed) catch {
+        std.Malformed { .. } => fail .InvalidUtf8 { offset },
+    }
+    trimmed
+}
+
+/// Zero-allocation `ByteSpan` variant of `decode_utf8` over `buf[start..start + len]`.
+@inline(always)
+pub fn decode_utf8_span(buf: [u8], start: u64, len: u64) -> ByteSpan fails { EbmlError } {
+    let sub: [u8] = decode_utf8(buf[start..start + len], start)?
+    ByteSpan.new(start, sub.len())
+}
+
+// ---------------------------------------------------------------------------
+// Minimal-Width Integer Encoders (RFC 8794 §7.1 / §7.2)
+// ---------------------------------------------------------------------------
+
+/// Compute the minimal encoded byte width (`1..=8`) of an EBML Unsigned Integer.
+@inline(always)
+pub fn uint_encoded_len(v: u64) -> u8 {
+    if v <= 0xFFu64 {
+        1u8
+    } else if v <= 0xFFFFu64 {
+        2u8
+    } else if v <= 0xFF_FFFFu64 {
+        3u8
+    } else if v <= 0xFFFF_FFFFu64 {
+        4u8
+    } else if v <= 0xFF_FFFF_FFFFu64 {
+        5u8
+    } else if v <= 0xFFFF_FFFF_FFFFu64 {
+        6u8
+    } else if v <= 0x00FF_FFFF_FFFF_FFFFu64 {
+        7u8
+    } else {
+        8u8
+    }
+}
+
+/// Append `v` in minimal big-endian byte width (`1..=8`) to `out`.
+pub fn push_uint_be_minimal(v: u64, mut out: std.bytes.Bytes) {
+    let w: u8 = uint_encoded_len(v)
+    let shift: u64 = (w.to_u64() - 1u64) * 8u64
+    let i: u8 = 0u8
+    while i < w {
+        out.push_byte(((v >> shift) & 0xFFu64).to_u8())
+        if shift >= 8u64 {
+            shift -= 8u64
+        }
+        i += 1u8
+    }
+}
+
+/// Compute the minimal encoded byte width (`1..=8`) of an EBML Signed Integer.
+@inline(always)
+pub fn int_encoded_len(v: i64) -> u8 {
+    if v >= -128i64 && v <= 127i64 {
+        1u8
+    } else if v >= -32_768i64 && v <= 32_767i64 {
+        2u8
+    } else if v >= -8_388_608i64 && v <= 8_388_607i64 {
+        3u8
+    } else if v >= -2_147_483_648i64 && v <= 2_147_483_647i64 {
+        4u8
+    } else if v >= -549_755_813_888i64 && v <= 549_755_813_887i64 {
+        5u8
+    } else if v >= -140_737_488_355_328i64 && v <= 140_737_488_355_327i64 {
+        6u8
+    } else if v >= -36_028_797_018_963_968i64 && v <= 36_028_797_018_963_967i64 {
+        7u8
+    } else {
+        8u8
+    }
+}
+
+/// Append signed `v` in minimal two's-complement big-endian byte width (`1..=8`) to `out`.
+pub fn push_int_be_minimal(v: i64, mut out: std.bytes.Bytes) {
+    let w: u8 = int_encoded_len(v)
+    let raw: u64 = v.to_u64()
+    let shift: u64 = (w.to_u64() - 1u64) * 8u64
+    let i: u8 = 0u8
+    while i < w {
+        out.push_byte(((raw >> shift) & 0xFFu64).to_u8())
+        if shift >= 8u64 {
+            shift -= 8u64
+        }
+        i += 1u8
+    }
+}

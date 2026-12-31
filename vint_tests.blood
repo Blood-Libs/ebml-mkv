@@ -1,0 +1,453 @@
+/// Exhaustive unit tests for RFC 8794 VINT codec, Element IDs, Data Sizes,
+/// Unknown-Size sentinels, signed VINTs, EBML leaf payload decoders, and
+/// Matroska/WebM schema constants.
+namespace ebml_mkv
+
+test "vint_width_lut_all_256_bytes" {
+    assert VINT_WIDTH_LUT[0u64] == 0u8
+    let b: u64 = 1u64
+    while b < 256u64 {
+        let expected: u8 = if b >= 0x80u64 {
+            1u8
+        } else if b >= 0x40u64 {
+            2u8
+        } else if b >= 0x20u64 {
+            3u8
+        } else if b >= 0x10u64 {
+            4u8
+        } else if b >= 0x08u64 {
+            5u8
+        } else if b >= 0x04u64 {
+            6u8
+        } else if b >= 0x02u64 {
+            7u8
+        } else {
+            8u8
+        }
+        assert VINT_WIDTH_LUT[b] == expected
+        b += 1u64
+    }
+}
+
+test "element_id_valid_1_to_4_bytes_roundtrip" {
+    let ids: [u32; 14] = [
+        0x81u32,
+        0xA3u32,
+        0xE7u32,
+        0xFEu32,
+        0x407Fu32,
+        0x4282u32,
+        0x4286u32,
+        0x7FFEu32,
+        0x20_3FFFu32,
+        0x2A_D7B1u32,
+        0x3F_FFFEu32,
+        0x101F_FFFFu32,
+        0x1A45_DFA3u32,
+        0x1FFF_FFFEu32,
+    ]
+    let widths: [u8; 14] = [
+        1u8, 1u8, 1u8, 1u8,
+        2u8, 2u8, 2u8, 2u8,
+        3u8, 3u8, 3u8,
+        4u8, 4u8, 4u8,
+    ]
+    let i: u64 = 0u64
+    while i < 14u64 {
+        let id: u32 = ids[i]
+        assert is_valid_element_id(id)
+        assert element_id_width(id)? == widths[i]
+        let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8u64)
+        encode_element_id(id, mut buf)?
+        assert buf.len() == widths[i].to_u64()
+        let dec: ElementIdDecoded = decode_element_id(buf.view_of(), 0u64)?
+        assert dec.id == id
+        assert dec.width == widths[i]
+        i += 1u64
+    }
+}
+
+test "element_id_rejects_reserved_nonshortest_and_overwide" {
+    // 0x00 leading byte -> InvalidVintZero
+    let r_zero: std.Result<ElementIdDecoded, EbmlError> = try decode_element_id([0x00u8], 0u64)
+    assert r_zero == .Err(.InvalidVintZero { offset: 0u64 })
+
+    // 5-byte leading byte -> width > 4 rejected
+    let r_w5: std.Result<ElementIdDecoded, EbmlError> = try decode_element_id([0x08u8, 0u8, 0u8, 0u8, 1u8], 0u64)
+    assert r_w5.is_err()
+
+    // All-zeros VINT_DATA (1..=4 bytes)
+    assert (try decode_element_id([0x80u8], 0u64)).is_err()
+    assert (try decode_element_id([0x40u8, 0x00u8], 0u64)).is_err()
+    assert (try decode_element_id([0x20u8, 0x00u8, 0x00u8], 0u64)).is_err()
+    assert (try decode_element_id([0x10u8, 0x00u8, 0x00u8, 0x00u8], 0u64)).is_err()
+
+    // All-ones VINT_DATA (1..=4 bytes)
+    assert (try decode_element_id([0xFFu8], 0u64)).is_err()
+    assert (try decode_element_id([0x7Fu8, 0xFFu8], 0u64)).is_err()
+    assert (try decode_element_id([0x3Fu8, 0xFFu8, 0xFFu8], 0u64)).is_err()
+    assert (try decode_element_id([0x1Fu8, 0xFFu8, 0xFFu8, 0xFFu8], 0u64)).is_err()
+
+    // Non-shortest form (RFC 8794 §5)
+    assert (try decode_element_id([0x40u8, 0x01u8], 0u64)).is_err()
+    assert (try decode_element_id([0x40u8, 0x7Eu8], 0u64)).is_err()
+    assert (try decode_element_id([0x20u8, 0x3Fu8, 0xFEu8], 0u64)).is_err()
+    assert (try decode_element_id([0x10u8, 0x1Fu8, 0xFFu8, 0xFEu8], 0u64)).is_err()
+
+    // Truncated Element ID
+    assert (try decode_element_id([0x1Au8, 0x45u8, 0xDFu8], 0u64)) == .Err(.UnexpectedEof { offset: 0u64, needed: 4u64 })
+    assert (try decode_element_id([], 0u64)) == .Err(.UnexpectedEof { offset: 0u64, needed: 1u64 })
+}
+
+test "data_size_1_to_8_bytes_and_boundaries" {
+    let vals: [u64; 16] = [
+        0u64,
+        1u64,
+        16u64,
+        126u64,
+        127u64,
+        200u64,
+        16_382u64,
+        16_383u64,
+        2_097_150u64,
+        2_097_151u64,
+        268_435_454u64,
+        268_435_455u64,
+        34_359_738_366u64,
+        4_398_046_511_102u64,
+        562_949_953_421_310u64,
+        MAX_KNOWN_DATA_SIZE,
+    ]
+    let exp_w: [u8; 16] = [
+        1u8, 1u8, 1u8, 1u8,
+        2u8, 2u8, 2u8, 3u8,
+        3u8, 4u8, 4u8, 5u8,
+        5u8, 6u8, 7u8, 8u8,
+    ]
+    let i: u64 = 0u64
+    while i < 16u64 {
+        let v: u64 = vals[i]
+        assert data_size_width(v)? == exp_w[i]
+        let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8u64)
+        encode_data_size(.Known(v), mut b)?
+        assert b.len() == exp_w[i].to_u64()
+        let dec: ElementSizeDecoded = decode_data_size(b.view_of(), 0u64)?
+        assert dec.size == .Known(v)
+        assert dec.width == exp_w[i]
+        i += 1u64
+    }
+
+    // Specific RFC / ebml-iterable byte checks: 16 -> [0x90], 127 -> [0x40, 0x7F]
+    let b16: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4u64)
+    encode_data_size(.Known(16u64), mut b16)?
+    assert std.bytes.eq(b16.view_of(), [0x90u8])
+
+    let b127: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4u64)
+    encode_data_size(.Known(127u64), mut b127)?
+    assert std.bytes.eq(b127.view_of(), [0x40u8, 0x7Fu8])
+
+    // Overlong fixed-width data size (allowed per RFC 8794 §6.1)
+    let b8: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8u64)
+    encode_data_size_fixed(1u64, 8u8, mut b8)?
+    assert std.bytes.eq(b8.view_of(), [0x01u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0x01u8])
+    let d8: ElementSizeDecoded = decode_data_size(b8.view_of(), 0u64)?
+    assert d8.size == .Known(1u64) && d8.width == 8u8
+
+    // Overflow >= 2^56 - 1 rejected
+    assert (try data_size_width(0x00FF_FFFF_FFFF_FFFFu64)).is_err()
+    assert (try data_size_width(1u64 << 56u64)).is_err()
+}
+
+test "data_size_all_8_unknown_sentinels" {
+    let u1: [u8; 1] = [0xFFu8]
+    let u2: [u8; 2] = [0x7Fu8, 0xFFu8]
+    let u3: [u8; 3] = [0x3Fu8, 0xFFu8, 0xFFu8]
+    let u4: [u8; 4] = [0x1Fu8, 0xFFu8, 0xFFu8, 0xFFu8]
+    let u5: [u8; 5] = [0x0Fu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8]
+    let u6: [u8; 6] = [0x07u8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8]
+    let u7: [u8; 7] = [0x03u8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8]
+    let u8b: [u8; 8] = [0x01u8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8]
+
+    assert decode_data_size(u1, 0u64)? == ElementSizeDecoded { size: .Unknown, width: 1u8 }
+    assert decode_data_size(u2, 0u64)? == ElementSizeDecoded { size: .Unknown, width: 2u8 }
+    assert decode_data_size(u3, 0u64)? == ElementSizeDecoded { size: .Unknown, width: 3u8 }
+    assert decode_data_size(u4, 0u64)? == ElementSizeDecoded { size: .Unknown, width: 4u8 }
+    assert decode_data_size(u5, 0u64)? == ElementSizeDecoded { size: .Unknown, width: 5u8 }
+    assert decode_data_size(u6, 0u64)? == ElementSizeDecoded { size: .Unknown, width: 6u8 }
+    assert decode_data_size(u7, 0u64)? == ElementSizeDecoded { size: .Unknown, width: 7u8 }
+    assert decode_data_size(u8b, 0u64)? == ElementSizeDecoded { size: .Unknown, width: 8u8 }
+
+    // Canonical UnknownSize encoding is 8 bytes [0x01, 0xFF, ..., 0xFF]
+    let enc: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8u64)
+    encode_data_size(.Unknown, mut enc)?
+    assert std.bytes.eq(enc.view_of(), u8b)
+}
+
+test "signed_vint_lacing_and_twos_complement" {
+    // Matroska EBML lacing range-shifted deltas (RFC 9559 §10.3.3)
+    let deltas: [i64; 11] = [
+        -1_048_575i64, -8_191i64, -300i64, -64i64, -63i64,
+        0i64, 63i64, 64i64, 500i64, 8_191i64, 1_048_575i64,
+    ]
+    let i: u64 = 0u64
+    while i < 11u64 {
+        let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8u64)
+        encode_lacing_svint(deltas[i], mut b)?
+        let dec: SignedVintDecoded = decode_lacing_svint(b.view_of(), 0u64)?
+        assert dec.value == deltas[i]
+        assert dec.width.to_u64() == b.len()
+        i += 1u64
+    }
+
+    // Two's complement signed VINT vectors from ebml-iterable docs
+    let tc1: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4u64)
+    encode_signed_vint(-33i64, mut tc1)?
+    assert std.bytes.eq(tc1.view_of(), [0xDFu8])
+    assert decode_signed_vint(tc1.view_of(), 0u64)?.value == -33i64
+
+    let tc2: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4u64)
+    encode_signed_vint(200i64, mut tc2)?
+    assert std.bytes.eq(tc2.view_of(), [0x40u8, 0xC8u8])
+    assert decode_signed_vint(tc2.view_of(), 0u64)?.value == 200i64
+
+    let tc3: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4u64)
+    encode_signed_vint(-200i64, mut tc3)?
+    assert std.bytes.eq(tc3.view_of(), [0x7Fu8, 0x38u8])
+    assert decode_signed_vint(tc3.view_of(), 0u64)?.value == -200i64
+
+    let tc4: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4u64)
+    encode_signed_vint(-1i64, mut tc4)?
+    assert std.bytes.eq(tc4.view_of(), [0xFFu8])
+    assert decode_signed_vint(tc4.view_of(), 0u64)?.value == -1i64
+}
+
+test "payload_decode_uint_and_int_all_widths" {
+    assert decode_uint([], 0u64)? == 0u64
+    assert decode_uint([0x2Au8], 0u64)? == 42u64
+    assert decode_uint([0x10u8, 0x00u8], 0u64)? == 4096u64
+    assert decode_uint([0x0Fu8, 0x42u8, 0x40u8], 0u64)? == 1_000_000u64
+    assert decode_uint([0xDEu8, 0xADu8, 0xBEu8, 0xEFu8], 0u64)? == 0xDEAD_BEEFu64
+    assert decode_uint([0x01u8, 0x02u8, 0x03u8, 0x04u8, 0x05u8], 0u64)? == 0x01_0203_0405u64
+    assert decode_uint([0x01u8, 0x02u8, 0x03u8, 0x04u8, 0x05u8, 0x06u8], 0u64)? == 0x0102_0304_0506u64
+    assert decode_uint([0x01u8, 0x02u8, 0x03u8, 0x04u8, 0x05u8, 0x06u8, 0x07u8], 0u64)? == 0x01_0203_0405_0607u64
+    assert decode_uint([0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8], 0u64)? == 0xFFFF_FFFF_FFFF_FFFFu64
+    assert (try decode_uint([1u8, 2u8, 3u8, 4u8, 5u8, 6u8, 7u8, 8u8, 9u8], 0u64)) == .Err(.InvalidIntLength { offset: 0u64, len: 9u64 })
+
+    // Signed ints: 0B=0, negatives across 1..=8B
+    assert decode_int([], 0u64)? == 0i64
+    assert decode_int([0xFFu8], 0u64)? == -1i64
+    assert decode_int([0x80u8], 0u64)? == -128i64
+    assert decode_int([0x7Fu8], 0u64)? == 127i64
+    assert decode_int([0xFFu8, 0x7Fu8], 0u64)? == -129i64
+    assert decode_int([0x80u8, 0x00u8], 0u64)? == -32_768i64
+    assert decode_int([0xFFu8, 0xFFu8, 0xCEu8], 0u64)? == -50i64
+    assert decode_int([0x80u8, 0x00u8, 0x00u8, 0x00u8], 0u64)? == -2_147_483_648i64
+    assert decode_int([0x80u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8], 0u64)? == -9_223_372_036_854_775_808i64
+    assert decode_int([0x7Fu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8, 0xFFu8], 0u64)? == 9_223_372_036_854_775_807i64
+    assert (try decode_int([0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8], 7u64)) == .Err(.InvalidIntLength { offset: 7u64, len: 9u64 })
+}
+
+test "payload_decode_float_date_ascii_and_utf8" {
+    // Float: 0B = 0.0, 4B = f32 BE, 8B = f64 BE
+    assert decode_float([], 0u64)?.to_bits() == 0u64
+    assert decode_float_bits([], 0u64)? == 0u64
+
+    let f32_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4u64)
+    f32_buf.push_u32_be(48000.0f32.to_bits())
+    assert decode_float(f32_buf.view_of(), 0u64)?.to_bits() == 48000.0f64.to_bits()
+    assert decode_float_bits(f32_buf.view_of(), 0u64)? == 48000.0f64.to_bits()
+
+    let f64_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8u64)
+    f64_buf.push_u64_be(3600.5f64.to_bits())
+    assert decode_float(f64_buf.view_of(), 0u64)?.to_bits() == 3600.5f64.to_bits()
+    assert (try decode_float([1u8, 2u8, 3u8], 10u64)) == .Err(.InvalidFloatLength { offset: 10u64, len: 3u64 })
+
+    // Date: 0B = 0, 8B = signed BE nanos from 2001-01-01T00:00:00Z
+    assert decode_date([], 0u64)? == 0i64
+    let d_buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8u64)
+    let neg_ns: i64 = -1_000_000_000i64
+    d_buf.push_u64_be(neg_ns.to_u64())
+    assert decode_date(d_buf.view_of(), 0u64)? == neg_ns
+    assert (try decode_date([0u8, 0u8, 0u8, 0u8], 5u64)) == .Err(.InvalidDateLength { offset: 5u64, len: 4u64 })
+
+    // ASCII with RFC 8794 §7.5 trailing NUL stripping & embedded NUL truncation
+    assert std.bytes.eq(decode_ascii("webm\0\0\0", 0u64)?, "webm")
+    let emb_nul: [u8; 6] = [0x6Du8, 0x6Bu8, 0x76u8, 0x00u8, 0xFFu8, 0x01u8]
+    assert std.bytes.eq(decode_ascii(emb_nul, 0u64)?, "mkv")
+    assert std.bytes.eq(decode_ascii("\0\0", 0u64)?, "")
+    assert (try decode_ascii([0x41u8, 0x01u8], 20u64)) == .Err(.InvalidAscii { offset: 21u64, byte: 0x01u8 })
+    assert (try decode_ascii([0x7Fu8], 0u64)).is_err()
+
+    // UTF-8 with trailing NUL stripping & strict UTF-8 validation
+    assert std.bytes.eq(decode_utf8("Olá WebM\0\0", 0u64)?, "Olá WebM")
+    assert (try decode_utf8([0xFFu8, 0xFEu8], 3u64)) == .Err(.InvalidUtf8 { offset: 3u64 })
+}
+
+test "matroska_schema_ids_valid_and_typed" {
+    let sample_ids: [u32; 40] = [
+        ID_EBML, ID_EBML_VERSION, ID_EBML_READ_VERSION, ID_EBML_MAX_ID_LENGTH,
+        ID_EBML_MAX_SIZE_LENGTH, ID_DOC_TYPE, ID_DOC_TYPE_VERSION, ID_DOC_TYPE_READ_VERSION,
+        ID_VOID, ID_CRC32, ID_SEGMENT, ID_SEEK_HEAD, ID_SEEK, ID_SEEK_ID, ID_SEEK_POSITION,
+        ID_INFO, ID_TIMESTAMP_SCALE, ID_DURATION, ID_DATE_UTC, ID_TITLE, ID_MUXING_APP,
+        ID_WRITING_APP, ID_TRACKS, ID_TRACK_ENTRY, ID_TRACK_NUMBER, ID_TRACK_UID, ID_TRACK_TYPE,
+        ID_CODEC_ID, ID_CODEC_PRIVATE, ID_VIDEO, ID_PIXEL_WIDTH, ID_PIXEL_HEIGHT, ID_AUDIO,
+        ID_SAMPLING_FREQUENCY, ID_CHANNELS, ID_BIT_DEPTH, ID_CUES, ID_CLUSTER,
+        ID_SIMPLE_BLOCK, ID_REFERENCE_BLOCK,
+    ]
+    let i: u64 = 0u64
+    while i < 40u64 {
+        let id: u32 = sample_ids[i]
+        assert is_valid_element_id(id)
+        assert tag_data_type(id) != .Unknown
+        i += 1u64
+    }
+    assert tag_data_type(ID_EBML) == .Master
+    assert tag_data_type(ID_DOC_TYPE) == .Ascii
+    assert tag_data_type(ID_DURATION) == .Float
+    assert tag_data_type(ID_DATE_UTC) == .Date
+    assert tag_data_type(ID_REFERENCE_BLOCK) == .Int
+    assert tag_data_type(ID_SIMPLE_BLOCK) == .Binary
+    assert tag_data_type(ID_MUXING_APP) == .Utf8
+    assert tag_name(ID_CLUSTER) == "Cluster"
+    assert tag_name(ID_SIMPLE_BLOCK) == "SimpleBlock"
+
+    // Unknown-size Master termination semantics (RFC 8794 §6.2)
+    assert is_ended_by(ID_CLUSTER, ID_CLUSTER)
+    assert is_ended_by(ID_CLUSTER, ID_CUES)
+    assert is_ended_by(ID_CLUSTER, ID_SEGMENT)
+    assert is_ended_by(ID_CLUSTER, ID_EBML)
+    assert !is_ended_by(ID_CLUSTER, ID_TIMESTAMP)
+    assert !is_ended_by(ID_CLUSTER, ID_SIMPLE_BLOCK)
+    assert !is_ended_by(ID_CLUSTER, ID_VOID)
+    assert !is_ended_by(ID_CLUSTER, ID_CRC32)
+    assert is_ended_by(ID_BLOCK_GROUP, ID_SIMPLE_BLOCK)
+    assert is_ended_by(ID_BLOCK_GROUP, ID_CLUSTER)
+    assert !is_ended_by(ID_BLOCK_GROUP, ID_BLOCK)
+}
+
+test "vint_raw_decode_encode_all_8_widths" {
+    let vals: [u64; 8] = [
+        0x7Fu64,
+        0x3FFFu64,
+        0x1F_FFFFu64,
+        0x0FFF_FFFFu64,
+        0x07_FFFF_FFFFu64,
+        0x03FF_FFFF_FFFFu64,
+        0x0001_FFFF_FFFF_FFFFu64,
+        0x00FF_FFFF_FFFF_FFFFu64,
+    ]
+    let w: u8 = 1u8
+    while w <= 8u8 {
+        let v: u64 = vals[w.to_u64() - 1u64]
+        let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8u64)
+        encode_vint_fixed(v, w, mut b)?
+        assert b.len() == w.to_u64()
+        let dec: VintDecoded = decode_vint(b.view_of(), 0u64)?
+        assert dec.value == v
+        assert dec.width == w
+        // Same all-ones encoding decodes as Unknown in decode_data_size
+        let sz: ElementSizeDecoded = decode_data_size(b.view_of(), 0u64)?
+        assert sz.size == .Unknown
+        assert sz.width == w
+        w += 1u8
+    }
+}
+
+test "vint_error_cases_eof_zero_and_width" {
+    assert (try decode_vint([], 0u64)) == .Err(.UnexpectedEof { offset: 0u64, needed: 1u64 })
+    assert (try decode_vint([0x00u8, 0x01u8], 0u64)) == .Err(.InvalidVintZero { offset: 0u64 })
+    // 8-byte VINT with only 4 bytes available
+    assert (try decode_vint([0x01u8, 0u8, 0u8, 0u8], 0u64)) == .Err(.UnexpectedEof { offset: 0u64, needed: 8u64 })
+    // Invalid explicit widths 0 and 9
+    let b: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8u64)
+    assert (try encode_vint_fixed(1u64, 0u8, mut b)) == .Err(.InvalidVintWidth { width: 0u8 })
+    assert (try encode_vint_fixed(1u64, 9u8, mut b)) == .Err(.InvalidVintWidth { width: 9u8 })
+    assert (try encode_data_size_fixed(127u64, 1u8, mut b)) == .Err(.VintOverflow { value: 127u64, max_width: 1u8 })
+    assert (try encode_vint_fixed(128u64, 1u8, mut b)) == .Err(.VintOverflow { value: 128u64, max_width: 1u8 })
+    assert (try encode_signed_vint(1i64 << 60i64, mut b)).is_err()
+    assert (try encode_lacing_svint(1i64 << 60i64, mut b)).is_err()
+}
+
+test "payload_zero_byte_defaults_rfc8794" {
+    assert decode_uint([], 0u64)? == 0u64
+    assert decode_int([], 0u64)? == 0i64
+    assert decode_float([], 0u64)?.to_bits() == 0u64
+    assert decode_date([], 0u64)? == 0i64
+    assert decode_ascii([], 0u64)?.len() == 0u64
+    assert decode_utf8([], 0u64)?.len() == 0u64
+}
+
+test "payload_float_special_and_invalid_lengths" {
+    let f32_neg: std.bytes.Bytes = std.bytes.Bytes.with_capacity(4u64)
+    f32_neg.push_u32_be((-12.75f32).to_bits())
+    assert decode_float(f32_neg.view_of(), 0u64)?.to_bits() == (-12.75f64).to_bits()
+
+    let f64_neg: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8u64)
+    f64_neg.push_u64_be((-0.125f64).to_bits())
+    assert decode_float(f64_neg.view_of(), 0u64)?.to_bits() == (-0.125f64).to_bits()
+
+    let neg_zero: [u8; 8] = [0x80u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8]
+    assert decode_float_bits(neg_zero, 0u64)? == 0x8000_0000_0000_0000u64
+
+    assert (try decode_float([0u8], 1u64)) == .Err(.InvalidFloatLength { offset: 1u64, len: 1u64 })
+    assert (try decode_float([0u8, 0u8], 2u64)) == .Err(.InvalidFloatLength { offset: 2u64, len: 2u64 })
+    assert (try decode_float([0u8, 0u8, 0u8, 0u8, 0u8], 5u64)) == .Err(.InvalidFloatLength { offset: 5u64, len: 5u64 })
+    assert (try decode_float([0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8], 7u64)) == .Err(.InvalidFloatLength { offset: 7u64, len: 7u64 })
+    assert (try decode_float([0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8, 0u8], 9u64)) == .Err(.InvalidFloatLength { offset: 9u64, len: 9u64 })
+}
+
+test "payload_ascii_and_utf8_edge_cases" {
+    // Full printable ASCII range 0x20..=0x7E
+    let ascii: Vec<u8> = Vec.with_capacity<u8>(98u64)
+    let c: u64 = 0x20u64
+    while c <= 0x7Eu64 {
+        ascii.push(c.to_u8())
+        c += 1u64
+    }
+    ascii.push(0u8)
+    ascii.push(0u8)
+    let dec_a: [u8] = decode_ascii(ascii.view_of(), 0u64)?
+    assert dec_a.len() == 95u64
+
+    // Multi-byte UTF-8: 2B, 3B, 4B sequences with trailing NUL padding
+    let utf8_ok: [u8; 12] = [
+        0xC3u8, 0xA9u8,             // 'é'
+        0xE2u8, 0x82u8, 0xACu8,     // '€'
+        0xF0u8, 0x9Fu8, 0x8Eu8, 0xACu8, // '🎬'
+        0x00u8, 0x00u8, 0xFFu8,     // NUL-terminated padding
+    ]
+    let dec_u: [u8] = decode_utf8(utf8_ok, 0u64)?
+    assert dec_u.len() == 9u64
+
+    // Truncated 3-byte UTF-8 rejected
+    assert (try decode_utf8([0xE2u8, 0x82u8], 4u64)) == .Err(.InvalidUtf8 { offset: 4u64 })
+}
+
+test "matroska_extended_schema_ids_and_parent_chains" {
+    let ext_ids: [u32; 32] = [
+        ID_DOC_TYPE_EXTENSION, ID_DOC_TYPE_EXTENSION_NAME, ID_DOC_TYPE_EXTENSION_VERSION,
+        ID_SEGMENT_UUID, ID_SEGMENT_FILENAME, ID_PREV_UUID, ID_NEXT_UUID,
+        ID_FLAG_FORCED, ID_FLAG_HEARING_IMPAIRED, ID_FLAG_LACING, ID_LANGUAGE_BCP47,
+        ID_CODEC_NAME, ID_CODEC_DELAY, ID_SEEK_PRE_ROLL, ID_CONTENT_ENCODINGS,
+        ID_CONTENT_ENCODING, ID_COLOUR, ID_MATRIX_COEFFICIENTS, ID_PRIMARIES,
+        ID_OUTPUT_SAMPLING_FREQUENCY, ID_CUE_DURATION, ID_CUE_BLOCK_NUMBER,
+        ID_POSITION, ID_PREV_SIZE, ID_BLOCK_ADDITIONS, ID_BLOCK_MORE,
+        ID_DISCARD_PADDING, ID_TAGS, ID_SIMPLE_TAG, ID_CHAPTERS,
+        ID_CHAPTER_ATOM, ID_ATTACHMENTS,
+    ]
+    let i: u64 = 0u64
+    while i < 32u64 {
+        let id: u32 = ext_ids[i]
+        assert is_valid_element_id(id)
+        assert tag_data_type(id) != .Unknown
+        let p: u32 = expected_parent_id(id)
+        assert p != PARENT_UNKNOWN
+        i += 1u64
+    }
+    assert expected_parent_id(ID_PRIMARIES) == ID_COLOUR
+    assert expected_parent_id(ID_COLOUR) == ID_VIDEO
+    assert expected_parent_id(ID_VIDEO) == ID_TRACK_ENTRY
+    assert expected_parent_id(ID_TRACK_ENTRY) == ID_TRACKS
+    assert expected_parent_id(ID_TRACKS) == ID_SEGMENT
+    assert expected_parent_id(ID_SEGMENT) == PARENT_ROOT
+}

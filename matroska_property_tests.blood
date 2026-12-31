@@ -1,0 +1,429 @@
+/// Zero-allocation (`@budget(max_heap_allocs: 0)`) proofs over complete Matroska/WebM
+/// containers, `std.Tape` round-trip property tests, and zero-trap fuzzing tests.
+namespace ebml_mkv
+
+@budget(max_heap_allocs: 0)
+@overflow(wrap)
+priv fn zero_alloc_stream_and_blocks_kernel(data: [u8]) -> u64 fails { EbmlError } {
+    let r: EbmlReader = EbmlReader.new_strict()
+    let h: u64 = 0xcbf2_9ce4_8422_2325u64
+    let prime: u64 = 0x0100_0000_01b3u64
+    let master_starts: u64 = 0u64
+    let master_ends: u64 = 0u64
+    let block_frames: u64 = 0u64
+
+    loop {
+        let .Some(ev) = r.next_event(data)? else { break }
+        match ev {
+            .StartMaster { id, .. } => {
+                master_starts += 1u64
+                h = (h ^ id.to_u64()) * prime
+            },
+            .EndMaster { id } => {
+                master_ends += 1u64
+                h = (h ^ id.to_u64()) * prime
+            },
+            .Uint { id, value } => {
+                h = (h ^ id.to_u64()) * prime
+                h = (h ^ value) * prime
+            },
+            .Int { id, value } => {
+                h = (h ^ id.to_u64()) * prime
+                h = (h ^ value.to_u64()) * prime
+            },
+            .Float { id, value } => {
+                h = (h ^ id.to_u64()) * prime
+                h = (h ^ value.to_bits()) * prime
+            },
+            .Date { id, nanos } => {
+                h = (h ^ id.to_u64()) * prime
+                h = (h ^ nanos.to_u64()) * prime
+            },
+            .String { id, span } => {
+                h = (h ^ id.to_u64()) * prime
+                let s: [u8] = span.slice(data)
+                let i: u64 = 0u64
+                while i < s.len() {
+                    h = (h ^ s[i].to_u64()) * prime
+                    i += 1u64
+                }
+            },
+            .Binary { id, span } => {
+                h = (h ^ id.to_u64()) * prime
+                let b: [u8] = span.slice(data)
+                if id == ID_SIMPLE_BLOCK || id == ID_BLOCK {
+                    let bv: SimpleBlockView = if id == ID_SIMPLE_BLOCK {
+                        parse_simple_block(b)?
+                    } else {
+                        parse_block(b)?
+                    }
+                    h = (h ^ bv.track_number) * prime
+                    h = (h ^ bv.timecode_offset.to_u16().to_u64()) * prime
+                    let fit: LaceFrameIter = bv.frames()
+                    loop {
+                        let .Some(fsp) = fit.next(b)? else { break }
+                        block_frames += 1u64
+                        let fb: [u8] = fsp.slice(b)
+                        let j: u64 = 0u64
+                        while j < fb.len() {
+                            h = (h ^ fb[j].to_u64()) * prime
+                            j += 1u64
+                        }
+                    }
+                } else {
+                    let i: u64 = 0u64
+                    while i < b.len() {
+                        h = (h ^ b[i].to_u64()) * prime
+                        i += 1u64
+                    }
+                }
+            },
+        }
+    }
+    assert master_starts == master_ends
+    assert block_frames >= 10u64
+    h ^ block_frames
+}
+
+test "zero_alloc_proof_complete_matroska_stream_and_all_lacing_modes" {
+    let w: EbmlWriter = EbmlWriter.with_capacity(4096u64)
+    w.write_ebml_header("webm", 4u64, 2u64)?
+    w.begin_master(ID_SEGMENT)?
+
+    w.begin_master(ID_INFO)?
+    w.write_uint(ID_TIMESTAMP_SCALE, 1_000_000u64)?
+    w.write_float_f64(ID_DURATION, 3600.5f64)?
+    w.write_utf8(ID_MUXING_APP, "ebml_mkv-zero-alloc")?
+    w.write_utf8(ID_WRITING_APP, "blood-budget-test")?
+    w.end_master(ID_INFO)?
+
+    w.begin_master(ID_TRACKS)?
+    w.begin_master(ID_TRACK_ENTRY)?
+    w.write_uint(ID_TRACK_NUMBER, 1u64)?
+    w.write_uint(ID_TRACK_UID, 11u64)?
+    w.write_uint(ID_TRACK_TYPE, TRACK_TYPE_VIDEO.to_u64())?
+    w.write_ascii(ID_CODEC_ID, "V_VP9")?
+    w.begin_master(ID_VIDEO)?
+    w.write_uint(ID_PIXEL_WIDTH, 1920u64)?
+    w.write_uint(ID_PIXEL_HEIGHT, 1080u64)?
+    w.end_master(ID_VIDEO)?
+    w.end_master(ID_TRACK_ENTRY)?
+
+    w.begin_master(ID_TRACK_ENTRY)?
+    w.write_uint(ID_TRACK_NUMBER, 2u64)?
+    w.write_uint(ID_TRACK_UID, 22u64)?
+    w.write_uint(ID_TRACK_TYPE, TRACK_TYPE_AUDIO.to_u64())?
+    w.write_ascii(ID_CODEC_ID, "A_OPUS")?
+    w.begin_master(ID_AUDIO)?
+    w.write_float_f32(ID_SAMPLING_FREQUENCY, 48000.0f32)?
+    w.write_uint(ID_CHANNELS, 2u64)?
+    w.write_uint(ID_BIT_DEPTH, 16u64)?
+    w.end_master(ID_AUDIO)?
+    w.end_master(ID_TRACK_ENTRY)?
+    w.end_master(ID_TRACKS)?
+
+    w.begin_master(ID_CUES)?
+    w.begin_master(ID_CUE_POINT)?
+    w.write_uint(ID_CUE_TIME, 0u64)?
+    w.begin_master(ID_CUE_TRACK_POSITIONS)?
+    w.write_uint(ID_CUE_TRACK, 1u64)?
+    w.write_uint(ID_CUE_CLUSTER_POSITION, 128u64)?
+    w.end_master(ID_CUE_TRACK_POSITIONS)?
+    w.end_master(ID_CUE_POINT)?
+    w.end_master(ID_CUES)?
+
+    w.begin_master(ID_CLUSTER)?
+    w.write_uint(ID_TIMESTAMP, 0u64)?
+    // Unlaced SimpleBlock
+    w.write_simple_block(1u64, 0i16, 0x80u8, [1u8, 2u8, 3u8, 4u8, 5u8, 6u8])?
+    // Xiph-laced SimpleBlock (3 frames)
+    let xiph_b: Vec<u8> = encode_laced_block_payload(2u64, 10i16, 0x00u8, .Xiph, [
+        [0x10u8, 0x11u8],
+        [0x20u8, 0x21u8, 0x22u8],
+        [0x30u8],
+    ])?
+    w.write_binary(ID_SIMPLE_BLOCK, xiph_b.view_of())?
+    // FixedSize-laced SimpleBlock (3 frames)
+    let fix_b: Vec<u8> = encode_laced_block_payload(2u64, 20i16, 0x00u8, .FixedSize, [
+        [1u8, 2u8],
+        [3u8, 4u8],
+        [5u8, 6u8],
+    ])?
+    w.write_binary(ID_SIMPLE_BLOCK, fix_b.view_of())?
+    // EBML-laced SimpleBlock (3 frames)
+    let ebml_b: Vec<u8> = encode_laced_block_payload(1u64, 30i16, 0x80u8, .Ebml, [
+        [9u8, 8u8, 7u8, 6u8],
+        [5u8, 4u8],
+        [3u8, 2u8, 1u8, 0u8, 9u8],
+    ])?
+    w.write_binary(ID_SIMPLE_BLOCK, ebml_b.view_of())?
+    // BlockGroup with Block + BlockDuration + ReferenceBlock
+    w.begin_master(ID_BLOCK_GROUP)?
+    w.write_block(1u64, 40i16, 0x00u8, [0xAAu8, 0xBBu8, 0xCCu8])?
+    w.write_uint(ID_BLOCK_DURATION, 33u64)?
+    w.write_int(ID_REFERENCE_BLOCK, -40i64)?
+    w.end_master(ID_BLOCK_GROUP)?
+    w.end_master(ID_CLUSTER)?
+
+    w.end_master(ID_SEGMENT)?
+    let wire: Vec<u8> = w.finish()?
+
+    // Runs strictly inside `@budget(max_heap_allocs: 0)` — traps on ANY heap allocation!
+    let digest: u64 = zero_alloc_stream_and_blocks_kernel(wire.view_of())?
+    assert digest != 0u64
+}
+
+@budget(max_heap_allocs: 0)
+priv fn zero_alloc_unknown_size_kernel(data: [u8]) -> u64 fails { EbmlError } {
+    let r: EbmlReader = EbmlReader.new_strict()
+    let clusters: u64 = 0u64
+    let blocks: u64 = 0u64
+    loop {
+        let .Some(ev) = r.next_event(data)? else { break }
+        match ev {
+            .StartMaster { id, .. } => {
+                if id == ID_CLUSTER { clusters += 1u64 }
+            },
+            .Binary { id, span } => {
+                if id == ID_SIMPLE_BLOCK {
+                    let sb: SimpleBlockView = parse_simple_block(span.slice(data))?
+                    blocks += sb.frame_count.to_u64()
+                }
+            },
+            _ => (),
+        }
+    }
+    clusters * 100u64 + blocks
+}
+
+test "zero_alloc_proof_unknown_size_streaming" {
+    let w: EbmlWriter = EbmlWriter.new()
+    w.write_ebml_header("webm", 4u64, 2u64)?
+    w.begin_master_unknown(ID_SEGMENT)?
+    let c: u64 = 0u64
+    while c < 3u64 {
+        w.begin_master_unknown(ID_CLUSTER)?
+        w.write_uint(ID_TIMESTAMP, c * 1000u64)?
+        w.write_simple_block(1u64, 0i16, 0x80u8, [c.to_u8(), 0xAAu8, 0xBBu8])?
+        w.end_master(ID_CLUSTER)?
+        c += 1u64
+    }
+    w.end_master(ID_SEGMENT)?
+    let wire: Vec<u8> = w.finish()?
+    assert zero_alloc_unknown_size_kernel(wire.view_of())? == 303u64
+}
+
+// ---------------------------------------------------------------------------
+// Property & Fuzz Tests (`std.Tape`)
+// ---------------------------------------------------------------------------
+
+priv fn tape_u8(mut t: std.Tape) -> u8 {
+    t.pick(256u64).to_u8()
+}
+
+priv fn tape_u16(mut t: std.Tape) -> u16 {
+    (tape_u8(mut t).to_u16() << 8u16) | tape_u8(mut t).to_u16()
+}
+
+priv fn tape_u32(mut t: std.Tape) -> u32 {
+    (tape_u16(mut t).to_u32() << 16u32) | tape_u16(mut t).to_u32()
+}
+
+priv fn tape_u64(mut t: std.Tape) -> u64 {
+    (tape_u32(mut t).to_u64() << 32u64) | tape_u32(mut t).to_u64()
+}
+
+priv fn tape_bytes(mut t: std.Tape, max_len: u64) -> Vec<u8> {
+    let n: u64 = t.pick(max_len + 1u64)
+    let out: Vec<u8> = Vec.with_capacity<u8>(n)
+    let i: u64 = 0u64
+    while i < n {
+        out.push(tape_u8(mut t))
+        i += 1u64
+    }
+    out
+}
+
+test "prop_vint_data_size_roundtrip_tape" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let raw: u64 = tape_u64(mut t) & 0x00FF_FFFF_FFFF_FFFFu64
+    let v: u64 = if raw == 0x00FF_FFFF_FFFF_FFFFu64 { raw - 1u64 } else { raw }
+    let buf: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8u64)
+    encode_data_size(.Known(v), mut buf)?
+    let dec: ElementSizeDecoded = decode_data_size(buf.view_of(), 0u64)?
+    assert dec.size == .Known(v)
+    assert dec.width.to_u64() == buf.len()
+}
+
+test "prop_signed_vints_and_int_payloads_roundtrip_tape" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    // Range-shifted lacing svint within +-32M
+    let raw_delta: i64 = (tape_u32(mut t) & 0x03FF_FFFFu32).to_i64() - 33_554_432i64
+    let b1: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8u64)
+    encode_lacing_svint(raw_delta, mut b1)?
+    assert decode_lacing_svint(b1.view_of(), 0u64)?.value == raw_delta
+
+    // Two's complement signed VINT
+    let b2: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8u64)
+    encode_signed_vint(raw_delta, mut b2)?
+    assert decode_signed_vint(b2.view_of(), 0u64)?.value == raw_delta
+
+    // Full 64-bit uint & int payloads
+    let uval: u64 = tape_u64(mut t)
+    let bu: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8u64)
+    push_uint_be_minimal(uval, mut bu)
+    assert decode_uint(bu.view_of(), 0u64)? == uval
+
+    let ival: i64 = tape_u64(mut t).to_i64()
+    let bi: std.bytes.Bytes = std.bytes.Bytes.with_capacity(8u64)
+    push_int_be_minimal(ival, mut bi)
+    assert decode_int(bi.view_of(), 0u64)? == ival
+}
+
+test "prop_lacing_roundtrip_tape" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let mode_idx: u64 = t.pick(4u64)
+    let mode: LacingMode = match mode_idx {
+        0u64 => .None,
+        1u64 => .Xiph,
+        2u64 => .FixedSize,
+        _ => .Ebml,
+    }
+    let track: u64 = 1u64 + t.pick(500u64)
+    let tc: i16 = tape_u16(mut t).to_i16()
+    let nframes: u64 = if mode == .None { 1u64 } else { 1u64 + t.pick(6u64) }
+    let fixed_len: u64 = t.pick(24u64)
+
+    let frames: Vec<Vec<u8>> = []
+    let expected: Vec<Vec<u8>> = []
+    let i: u64 = 0u64
+    while i < nframes {
+        let flen: u64 = if mode == .FixedSize { fixed_len } else { t.pick(300u64) }
+        let f: Vec<u8> = Vec.with_capacity<u8>(flen)
+        let j: u64 = 0u64
+        while j < flen {
+            f.push(((i * 31u64 + j * 17u64) & 0xFFu64).to_u8())
+            j += 1u64
+        }
+        expected.push(f.clone())
+        frames.push(move f)
+        i += 1u64
+    }
+
+    let raw: Vec<u8> = encode_laced_block_payload(track, tc, 0x80u8, mode, frames)?
+    let bv: SimpleBlockView = parse_simple_block(raw.view_of())?
+    assert bv.track_number == track
+    assert bv.timecode_offset == tc
+    assert bv.lacing == mode
+    assert bv.frame_count.to_u64() == nframes
+
+    let it: LaceFrameIter = bv.frames()
+    let idx: u64 = 0u64
+    loop {
+        let .Some(sp) = it.next(raw.view_of())? else { break }
+        assert std.bytes.eq(sp.slice(raw.view_of()), expected[idx].view_of())
+        idx += 1u64
+    }
+    assert idx == nframes
+}
+
+test "prop_ebml_container_roundtrip_tape" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let n_clusters: u64 = 1u64 + t.pick(4u64)
+    let w: EbmlWriter = EbmlWriter.with_capacity(512u64)
+    w.write_ebml_header("webm", 4u64, 2u64)?
+    w.begin_master(ID_SEGMENT)?
+    w.begin_master(ID_INFO)?
+    let scale: u64 = 1_000_000u64
+    w.write_uint(ID_TIMESTAMP_SCALE, scale)?
+    w.write_float_f64(ID_DURATION, (10u64 + t.pick(1000u64)).to_f64() + 0.5f64)?
+    w.end_master(ID_INFO)?
+
+    let total_sb: u64 = 0u64
+    let c: u64 = 0u64
+    while c < n_clusters {
+        w.begin_master(ID_CLUSTER)?
+        w.write_uint(ID_TIMESTAMP, c * 500u64)?
+        let nb: u64 = 1u64 + t.pick(4u64)
+        let b: u64 = 0u64
+        while b < nb {
+            let pay: Vec<u8> = tape_bytes(mut t, 48u64)
+            w.write_simple_block(1u64 + (b & 1u64), (b * 33u64).to_i16(), 0x80u8, pay.view_of())?
+            total_sb += 1u64
+            b += 1u64
+        }
+        w.end_master(ID_CLUSTER)?
+        c += 1u64
+    }
+    w.end_master(ID_SEGMENT)?
+    let wire: Vec<u8> = w.finish()?
+
+    let info: MatroskaInfo = probe_matroska(wire.view_of())?
+    assert info.doc_type == "webm"
+    assert info.timestamp_scale == scale
+    assert info.cluster_count == n_clusters
+    assert info.simple_block_count == total_sb
+}
+
+test "prop_ebml_reader_and_probe_fuzz_no_trap" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let raw: Vec<u8> = tape_bytes(mut t, 200u64)
+    let s: [u8] = raw.view_of()
+
+    // Non-strict streaming reader: must terminate cleanly without trapping
+    let r1: EbmlReader = EbmlReader.new()
+    let steps: u64 = 0u64
+    while steps < 512u64 {
+        let ev: std.Result<Option<EbmlEvent>, EbmlError> = try r1.next_event(s)
+        match ev {
+            .Ok(.Some(_)) => steps += 1u64,
+            .Ok(.None) => break,
+            .Err(_) => break,
+        }
+    }
+
+    // Strict streaming reader
+    let r2: EbmlReader = EbmlReader.new_strict()
+    steps = 0u64
+    while steps < 512u64 {
+        let ev: std.Result<Option<EbmlEvent>, EbmlError> = try r2.next_event(s)
+        match ev {
+            .Ok(.Some(_)) => steps += 1u64,
+            .Ok(.None) => break,
+            .Err(_) => break,
+        }
+    }
+
+    // Raw header reader & probe_matroska
+    let r3: EbmlReader = EbmlReader.new()
+    let raw_res: std.Result<Option<RawElement>, EbmlError> = try r3.next_raw(s)
+    let pr: std.Result<MatroskaInfo, EbmlError> = try probe_matroska(s)
+    assert (raw_res.is_ok() || raw_res.is_err()) && (pr.is_ok() || pr.is_err())
+}
+
+test "prop_simple_block_and_lacing_fuzz_no_trap" (seed: u64, mut t: std.Tape) {
+    let _ = seed
+    let raw: Vec<u8> = tape_bytes(mut t, 160u64)
+    let s: [u8] = raw.view_of()
+    let r1: std.Result<SimpleBlockView, EbmlError> = try parse_simple_block(s)
+    match r1 {
+        .Ok(bv) => {
+            let it: LaceFrameIter = bv.frames()
+            let count: u64 = 0u64
+            while count < 300u64 {
+                let nxt: std.Result<Option<ByteSpan>, EbmlError> = try it.next(s)
+                match nxt {
+                    .Ok(.Some(sp)) => {
+                        assert sp.end() <= s.len()
+                        count += 1u64
+                    },
+                    .Ok(.None) => break,
+                    .Err(_) => break,
+                }
+            }
+        },
+        .Err(_) => (),
+    }
+    let r2: std.Result<SimpleBlockView, EbmlError> = try parse_block(s)
+    assert r2.is_ok() || r2.is_err()
+}

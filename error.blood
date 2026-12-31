@@ -1,0 +1,89 @@
+/// Error taxonomy and zero-copy `ByteSpan` shared across VINT, Matroska schema,
+/// streaming `EbmlReader`, `SimpleBlock` / lacing decoders, and `EbmlWriter`.
+///
+/// Every type in this module is `@derive(Copy, Eq, Show)` and performs zero heap
+/// allocations on both success and failure paths.
+namespace ebml_mkv
+
+/// Zero-copy `[start .. start + len]` window into an external byte buffer.
+@derive(Copy, Eq, Show)
+pub struct ByteSpan {
+    pub start: u64
+    pub len: u64
+}
+
+/// Construct an empty `ByteSpan` at offset `0`.
+@inline(always)
+pub fn ByteSpan.empty() -> ByteSpan {
+    ByteSpan { start: 0u64, len: 0u64 }
+}
+
+/// Construct a `ByteSpan` starting at `start` with length `len`.
+@inline(always)
+pub fn ByteSpan.new(start: u64, len: u64) -> ByteSpan {
+    ByteSpan { start, len }
+}
+
+/// Exclusive end offset (`start + len`).
+@inline(always)
+pub fn ByteSpan.end(s: ByteSpan) -> u64 {
+    s.start + s.len
+}
+
+/// True iff `len == 0`.
+@inline(always)
+pub fn ByteSpan.is_empty(s: ByteSpan) -> bool {
+    s.len == 0u64
+}
+
+/// Borrow the corresponding byte slice from `buf`.
+@inline(always)
+pub fn ByteSpan.slice(s: ByteSpan, buf: [u8]) -> [u8] from { buf } {
+    buf[s.start..s.start + s.len]
+}
+
+/// Comprehensive zero-allocation error taxonomy for EBML (RFC 8794) and
+/// Matroska / WebM (RFC 9559) decoding and encoding.
+@derive(Copy, Eq, Show)
+pub enum EbmlError {
+    /// Input buffer ended before the required number of bytes were available.
+    UnexpectedEof { pub offset: u64, pub needed: u64 }
+    /// Leading VINT octet was `0x00` (width > 8 bytes is forbidden by RFC 8794).
+    InvalidVintZero { pub offset: u64 }
+    /// Element ID violated RFC 8794 §5 (width > 4, all-zeros/all-ones data, or non-shortest form).
+    InvalidElementId { pub offset: u64, pub raw: u32 }
+    /// Value cannot be represented in an EBML VINT of the requested/maximum byte width.
+    VintOverflow { pub value: u64, pub max_width: u8 }
+    /// Signed VINT value lies outside the representable range for the requested/maximum width.
+    SignedVintOverflow { pub value: i64, pub max_width: u8 }
+    /// Unknown-size sentinel (`all-ones` VINT_DATA) encountered on a non-Master element.
+    UnknownSizeNotAllowed { pub offset: u64, pub id: u32 }
+    /// Unsigned or signed integer element exceeded 8 octets (RFC 8794 §7.1 / §7.2).
+    InvalidIntLength { pub offset: u64, pub len: u64 }
+    /// Float element length was not `0`, `4`, or `8` octets (RFC 8794 §7.4).
+    InvalidFloatLength { pub offset: u64, pub len: u64 }
+    /// Date element length was neither `0` nor `8` octets (RFC 8794 §7.3).
+    InvalidDateLength { pub offset: u64, pub len: u64 }
+    /// ASCII string element contained a non-printable byte outside `0x20..=0x7E` (RFC 8794 §7.5).
+    InvalidAscii { pub offset: u64, pub byte: u8 }
+    /// UTF-8 string element contained invalid UTF-8 byte sequences (RFC 8794 §7.6).
+    InvalidUtf8 { pub offset: u64 }
+    /// Master nesting exceeded `MAX_MASTER_DEPTH` (`32`).
+    MaxDepthExceeded { pub offset: u64, pub depth: u64 }
+    /// Child element's bytes extended past its enclosing known-size Master boundary.
+    ElementExceedsParent { pub offset: u64, pub id: u32, pub end: u64, pub parent_end: u64 }
+    /// Unknown Element ID encountered while strict schema mode was enabled.
+    UnknownElementId { pub offset: u64, pub id: u32 }
+    /// Malformed `SimpleBlock` or `Block` header (truncated or track number 0).
+    InvalidSimpleBlock { pub offset: u64 }
+    /// Malformed Xiph, Fixed-Size, or EBML lacing table inside a block.
+    InvalidLacing { pub offset: u64 }
+    /// Writer attempted to close a Master when no Master frame was open.
+    MasterStackEmpty
+    /// Writer attempted to close a Master with an ID not matching the top open Master.
+    MismatchedMasterEnd { pub expected: u32, pub got: u32 }
+    /// Writer finished while one or more Master containers remained unclosed.
+    UnclosedMaster { pub id: u32 }
+    /// Fixed-width VINT argument was outside `1..=8`.
+    InvalidVintWidth { pub width: u8 }
+}
