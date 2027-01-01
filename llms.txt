@@ -1,0 +1,26 @@
+# ebml-mkv (Blood-Libs)
+
+> Pure-Blood (caps: [], 0 unsafe, freestanding wasm32) zero-alloc RFC 8794 EBML & RFC 9559 Matroska/WebM container codec: VINT IDs/sizes, 100+ MKV IDs, SimpleBlock/Lacing iterator, probe & canonical writer
+
+- Version: v0.1.0
+- Package name: ebml_mkv
+- Install: `blood pkg add github:Blood-Libs/ebml-mkv@v0.1.0 --name ebml_mkv`
+- License: MIT
+- Purity: caps: [], 0 unsafe, freestanding wasm32-unknown-unknown
+- Category: Media, 3D & Graphics
+- Repository: https://github.com/Blood-Libs/ebml-mkv
+- Docs: https://blood-libs.github.io/ebml-mkv/
+- Benchmarks: https://blood-libs.github.io/benchmarks/
+
+## Benchmark Summary (vs Rust 1.101, Ryzen 9 9950X3D)
+- Native x86_64: Blood 0.156 ms vs Rust 0.186 ms (1.19x Rust/Blood)
+- WASM32: Blood 0.158 ms vs Rust 0.218 ms
+- Native ELF: Blood 173.5 KiB vs Rust 336.3 KiB (-48%)
+- Peak RSS: Blood 1912 KiB vs Rust 2136 KiB (-10%)
+
+## Modules (5 source files, 4200 LOC, 41 pub fn)
+- `error.blood` (89 LOC, 0 pub fn, 2 pub types)
+- `matroska.blood` (1026 LOC, 7 pub fn, 155 pub types)
+- `reader.blood` (359 LOC, 0 pub fn, 5 pub types)
+- `vint.blood` (726 LOC, 32 pub fn, 8 pub types)
+- `writer.blood` (454 LOC, 2 pub fn, 1 pub types)
